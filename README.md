@@ -45,6 +45,21 @@ Download the zip from the releases page. In KiCad open the **Plugin and Content 
 
 Needs KiCad 10. The Windows and Linux (x64) router programs are in the zip. On other systems it is built the first time you use it, which needs a C++ compiler (`c++`, `g++` or `clang++`). Developed and tested on KiCad 10.0.6 under Windows. The Linux router program passes its own tests, but the plugin has not been tried in KiCad on Linux or macOS.
 
+## How to use it
+
+![The plugin window](docs/window.png)
+
+1. Open your board in KiCad's **PCB editor**, with the parts placed, the net classes set and the important tracks laid by hand.
+2. Click the **Pathfinder Router** button in the toolbar, or choose **Tools > External Plugins > Pathfinder Router**.
+3. Set the time limit. It stops sooner when everything is joined.
+4. Tick what you want:
+   - **Only the nets of the selected parts and pads** routes part of the board. Select the parts before you open the window.
+   - **Remove existing tracks and vias first** starts from bare. Leave it unticked to keep the tracks you have laid. Locked ones always stay.
+   - **Add ground vias beside signal vias** needs ground poured on two layers.
+   - **Layers to route on** starts with the outer layers, and inner ones that are not mostly plane.
+5. Press **Route**. The open board is not touched until the end. **Stop** ends it early and keeps what is done so far.
+6. Read the report. It names the nets it could not join and those it had to narrow, and counts any new design rule errors. Look the board over, then save it.
+
 ## Compared with Freerouting
 
 | KiCad demo board | To join | Freerouting: time | not joined | new errors | Pathfinder: time | not joined | new errors |
