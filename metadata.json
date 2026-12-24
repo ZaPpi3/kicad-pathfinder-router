@@ -1,0 +1,13 @@
+{
+  "$schema": "https://go.kicad.org/pcm/schemas/v2",
+  "name": "Pathfinder Router",
+  "description": "Autorouter that runs inside KiCad",
+  "description_full": "Routes the open board, or just the selected parts, using the board's own net classes. Nets negotiate for space instead of being routed in a fixed order, so few get walled in. Existing tracks are kept. The result is checked with KiCad's design rule check before you see it.",
+  "identifier": "com.github.zappi3.kicad-pathfinder-router",
+  "type": "plugin",
+  "author": {"name": "ZaPpi3", "contact": {"web": "https://github.com/ZaPpi3"}},
+  "license": "PolyForm-Noncommercial-1.0.0",
+  "resources": {"homepage": "https://github.com/ZaPpi3/kicad-pathfinder-router"},
+  "tags": ["autorouter", "routing", "pcbnew"],
+  "versions": [{"version": "0.1.0", "status": "testing", "kicad_version": "10.0", "runtime": "swig"}]
+}

@@ -1,0 +1,231 @@
+# Copyright (c) 2026 ZaPpi3, https://github.com/ZaPpi3/kicad-pathfinder-router
+# PolyForm Noncommercial License 1.0.0, see LICENSE.
+"""The toolbar button: a small window, the engine in the background, tracks back onto the open board."""
+import json, os, re, shutil, subprocess, sys, tempfile, threading, time
+from pathlib import Path
+import pcbnew
+import wx
+
+HERE = Path(__file__).resolve().parent
+TITLE = "Pathfinder Router"
+
+
+def python():
+    """KiCad's own Python. Inside KiCad sys.executable can be KiCad itself."""
+    d = Path(sys.executable).resolve().parent
+    for p in (d / "python.exe", d / "python3", d / "python", Path(sys.prefix) / "bin" / "python3",
+              Path("/Applications/KiCad/KiCad.app/Contents/Frameworks/Python.framework/Versions/Current/bin/python3")):
+        if p.exists():
+            return str(p)
+    return shutil.which("python3") or shutil.which("python")
+
+
+class Window(wx.Dialog):
+    def __init__(self, parent, board):
+        super().__init__(parent, title=TITLE, style=wx.DEFAULT_DIALOG_STYLE | wx.RESIZE_BORDER)
+        self.board, self.proc, self.result, self.tmp = board, None, None, None
+        self.cu = [l for l in board.GetEnabledLayers().CuStack()]
+        chosen = sum(p.IsSelected() for fp in board.GetFootprints() for p in fp.Pads()) + sum(fp.IsSelected() for fp in board.GetFootprints())
+
+        self.limit = wx.SpinCtrl(self, min=1, max=600, initial=20)
+        self.only = wx.CheckBox(self, label="Only the nets of the selected parts and pads")
+        self.only.Enable(bool(chosen)); self.only.SetValue(False)
+        self.clear = wx.CheckBox(self, label="Remove existing tracks and vias first (locked ones stay)")
+        self.stitch = wx.CheckBox(self, label="Add ground vias beside signal vias (needs ground poured on two layers)")
+        self.stitch.SetValue(True)
+        self.layers = wx.CheckListBox(self, choices=[board.GetLayerName(l) for l in self.cu], size=(-1, min(6, len(self.cu)) * 24 + 8))
+        for i, on in enumerate(self.usual()):
+            self.layers.Check(i, on)
+        self.stage = wx.StaticText(self, label="Track widths, clearances and vias come from the board's net classes.\nExisting tracks are kept and routed around.")
+        self.bar = wx.Gauge(self, range=100)
+        self.clock = wx.StaticText(self, label="")
+        self.timer = wx.Timer(self)
+        self.Bind(wx.EVT_TIMER, self.tick, self.timer)
+        self.go = wx.Button(self, label="Route")
+        self.close = wx.Button(self, wx.ID_CANCEL, "Close")
+
+        row = wx.BoxSizer(wx.HORIZONTAL)
+        row.Add(wx.StaticText(self, label="Time limit in minutes (stops sooner when everything is joined)"), 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 8)
+        row.Add(self.limit)
+        buttons = wx.BoxSizer(wx.HORIZONTAL)
+        buttons.AddStretchSpacer(); buttons.Add(self.go, 0, wx.RIGHT, 8); buttons.Add(self.close)
+        s = wx.BoxSizer(wx.VERTICAL)
+        for w in (row, self.only, self.clear, self.stitch, wx.StaticText(self, label="Layers to route on"), self.layers, self.stage, self.bar, self.clock, buttons):
+            s.Add(w, 1 if w is self.stage else 0, wx.EXPAND | wx.ALL, 8)
+        self.SetSizerAndFit(s)
+        self.SetSize((460, max(420, self.GetSize().y)))
+        self.CentreOnParent()
+        self.go.SetDefault()
+        self.go.Bind(wx.EVT_BUTTON, self.start)
+        self.close.Bind(wx.EVT_BUTTON, self.stop)
+        self.Bind(wx.EVT_CLOSE, self.stop)
+
+    def usual(self):
+        """Outer layers, and inner ones that are not mostly filled with a plane."""
+        area = lambda z: z.Outline().Area()
+        bb = self.board.GetBoardEdgesBoundingBox()
+        whole = max(1.0, float(bb.GetWidth()) * bb.GetHeight())
+        for l in self.cu:
+            full = sum(area(z) for z in self.board.Zones() if z.IsOnLayer(l) and not z.GetIsRuleArea())
+            yield l in (pcbnew.F_Cu, pcbnew.B_Cu) or (self.board.GetLayerType(l) != pcbnew.LT_POWER and full < 0.5 * whole)
+
+    def start(self, _):
+        picked = [i for i in range(len(self.cu)) if self.layers.IsChecked(i)]
+        if not picked:
+            return wx.MessageBox("Choose at least one layer.", TITLE, wx.OK | wx.ICON_INFORMATION, self)
+        self.tmp = Path(tempfile.mkdtemp(prefix="pathfinder_"))
+        name = Path(self.board.GetFileName() or "board.kicad_pcb").name
+        work = self.tmp / name
+        # A copy as it is on screen now, unsaved changes included. The open board is not touched until the end.
+        pcbnew.SaveBoard(str(work), self.board, True)
+        for ext in (".kicad_pro", ".kicad_dru"):
+            real = Path(self.board.GetFileName()).with_suffix(ext)
+            if self.board.GetFileName() and real.exists():
+                shutil.copy(real, work.with_suffix(ext))
+        cmd = [python(), str(HERE / "engine.py"), str(work), str(self.tmp / ("routed_" + name)), "--minutes", str(self.limit.GetValue()),
+               "--result", str(self.tmp / "result.json"), "--stop", str(self.tmp / "stop"),
+               "--layers", ",".join(pcbnew.LayerName(self.cu[i]) for i in picked)]
+        if self.only.GetValue():
+            nets = {p.GetNetname() for fp in self.board.GetFootprints() for p in fp.Pads() if p.IsSelected() or fp.IsSelected()} - {""}
+            (self.tmp / "nets.json").write_text(json.dumps(sorted(nets)), encoding="utf-8")
+            cmd += ["--nets", str(self.tmp / "nets.json")]
+        if self.clear.GetValue():
+            cmd.append("--strip")
+        if not self.stitch.GetValue():
+            cmd.append("--no-stitch")
+        for w in (self.go, self.limit, self.only, self.clear, self.stitch, self.layers):
+            w.Disable()
+        self.close.SetLabel("Stop")
+        self.began, self.last = time.time(), ""
+        self.timer.Start(1000)
+        env = {k: v for k, v in os.environ.items() if k not in ("PYTHONHOME", "PYTHONPATH")} if os.name == "nt" else None
+        self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace", env=env,
+                                     **({"creationflags": 0x08000000} if os.name == "nt" else {}))
+        threading.Thread(target=self.listen, daemon=True).start()
+
+    def listen(self):
+        tail = []
+        for line in self.proc.stdout:
+            line = line.strip()
+            if line and "memory leak" not in line and "image handler" not in line:
+                tail = (tail + [line])[-6:]
+            wx.CallAfter(self.show, line)
+        self.proc.wait()
+        wx.CallAfter(self.finish, tail)
+
+    def show(self, line):
+        if not self:
+            return
+        f = line.split()
+        if line.startswith("STAGE"):
+            self.say(line[6:])
+        elif line.startswith("ROUND") and len(f) == 5:
+            left = int(f[2])
+            self.say(f"Round {int(f[1]) + 1}: {left} nets still in each other's way" if left else "Every net has its own way through")
+        elif line.startswith("FINISH") or line.startswith("LEFT"):
+            self.say(f"Working on the last {f[1]}" if f[1] != "0" else "Every net has its own way through")
+        elif line.startswith("TIDY"):
+            self.say("Shortening tracks and saving vias")
+        elif line.startswith("POUR"):
+            self.say(f"Joining {f[1]} places where tracks cut a zone")
+
+    def tick(self, _):
+        t = int(time.time() - self.began)
+        self.bar.SetValue(min(100, t * 100 // (self.limit.GetValue() * 60)))
+        self.clock.SetLabel(f"{t // 60}:{t % 60:02d} of {self.limit.GetValue()}:00")
+
+    def say(self, text):
+        self.stage.SetLabel(text)
+        self.Layout()
+
+    def finish(self, tail):
+        if not self:
+            return
+        self.timer.Stop()
+        f = self.tmp / "result.json"
+        if f.exists():
+            self.result = json.loads(f.read_text(encoding="utf-8"))
+            self.EndModal(wx.ID_OK)
+            return
+        err = next((l[6:] for l in tail if l.startswith("ERROR")), "\n".join(tail) or "The router stopped without a word.")
+        wx.MessageBox(err, TITLE, wx.OK | wx.ICON_ERROR, self)
+        self.EndModal(wx.ID_CANCEL)
+
+    def stop(self, _):
+        if self.proc and self.proc.poll() is None:
+            (self.tmp / "stop").write_text("")          # the router hands over what it has so far
+            self.say("Stopping, and keeping what is done")
+            self.close.Disable()
+            return
+        self.EndModal(wx.ID_CANCEL)
+
+
+def place(board, res, clear):
+    """Put the finished tracks on the open board, in one group that can be deleted in one go."""
+    from . import engine
+    if clear:
+        for t in [t for t in board.GetTracks() if not t.IsLocked()]:
+            board.Delete(t)
+    group = pcbnew.PCB_GROUP(board)
+    group.SetName(TITLE + time.strftime(" %Y-%m-%d %H:%M"))
+    board.Add(group)
+    nets = {n.GetNetname(): c for c, n in board.GetNetInfo().NetsByNetcode().items()}
+    for it in res["items"]:
+        t = engine.make(board, it, nets[it["net"]])
+        board.Add(t)
+        group.AddItem(t)
+    if board.Zones():
+        pcbnew.ZONE_FILLER(board).Fill(board.Zones())
+    pcbnew.Refresh()
+
+
+def report(res):
+    a, b = res["after"], res["before"]
+    t = int(res["seconds"])
+    took = f"{t // 60} min {t % 60} s" if t >= 60 else f"{t} s"
+    lines = [f"{sum('seg' in i for i in res['items'])} track pieces and {sum('via' in i for i in res['items'])} vias in {took}."]
+    if a and b:
+        lines.append(f"Connections left to make: {a['unconnected']} of {b['unconnected']}.")
+        new = {k: v - b["errors"].get(k, 0) for k, v in a["errors"].items() if v > b["errors"].get(k, 0)}
+        lines.append("Design rule check: no new errors." if not new else "New design rule errors: " + ", ".join(f"{v} {k.replace('_', ' ')}" for k, v in new.items()) + ".")
+    else:
+        lines.append("kicad-cli was not found, so run the design rule check yourself.")
+    if res["missing"]:
+        lines.append("No way through for: " + ", ".join(sorted(res["missing"])[:12]) + (" and more." if len(res["missing"]) > 12 else "."))
+        pins = sorted({p for v in res["shut"].values() for p in v})
+        if pins:
+            lines.append("No track of the net class width and clearance fits out of these pins: " + ", ".join(pins[:20]) + (" and more." if len(pins) > 20 else ".") + " A narrower track or a smaller clearance for their nets would let them out.")
+        if res["spare"]:
+            lines.append("Layers not routed on: " + ", ".join(res["spare"]) + ". Ticking one or two of them gives more room, at the cost of cutting into any plane there.")
+    for ref, nets in res["under"].items():
+        lines.append(f"Under the crystal {ref}, for want of another way: " + ", ".join(nets[:12]) + ".")
+    if res["stitched"]:
+        lines.append(f"Ground vias added beside signal vias: {res['stitched']}." + (f" {res['lone']} signal vias had no room for one." if res["lone"] else ""))
+    if res["narrow"]:
+        lines.append("Narrower than their net class in places, to get to tight pins: " + ", ".join(f"{n} ({v:g} mm)" for n, v in sorted(res["narrow"].items(), key=lambda q: -q[1])[:12]) + ".")
+    if res["pairs"]:
+        lines.append("These look like differential pairs. They were routed as single tracks, so check them or route them by hand first: "
+                     + ", ".join(p[0].rstrip("+Pp") or p[0] for p in res["pairs"][:10]) + ".")
+    return "\n\n".join(lines)
+
+
+class PathfinderRouter(pcbnew.ActionPlugin):
+    def defaults(self):
+        self.name = TITLE
+        self.category = "Routing"
+        self.description = "Autoroute the board, or the selected parts, inside KiCad"
+        self.show_toolbar_button = True
+        self.icon_file_name = str(HERE / "icon.png")
+
+    def Run(self):
+        board = pcbnew.GetBoard()
+        parent = next((w for w in wx.GetTopLevelWindows() if w.GetName() == "PcbFrame"), None)
+        d = Window(parent, board)
+        try:
+            if d.ShowModal() == wx.ID_OK and d.result:
+                place(board, d.result, d.clear.GetValue())
+                wx.MessageBox(report(d.result), TITLE, wx.OK | wx.ICON_INFORMATION, parent)
+        finally:
+            if d.tmp:
+                shutil.rmtree(d.tmp, ignore_errors=True)
+            d.Destroy()
