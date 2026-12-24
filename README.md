@@ -76,8 +76,6 @@ Same bare boards, same rules, 4 threads and a limit of 60 seconds each, on a six
 
 Freerouting is quicker on the smallest board. It also gets further when given more time: in 5 minutes it joined everything on StickHub, with 22 new errors, and left 38 open on One-Air-Max.
 
-Not every board comes out complete. Of KiCad's larger demos, Tiny Tapeout still had 11 of 446 connections open after 200 seconds. The report names whatever is left.
-
 ## How it works
 
 The method is negotiated congestion, known as PathFinder from FPGA routing. Every net first takes the way it likes best, even through others. Places that more than one net wants get dearer each round, until the nets that can go elsewhere do. So the order the nets are routed in matters much less, and few get walled in.
