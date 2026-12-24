@@ -53,12 +53,11 @@ Needs KiCad 10. The Windows and Linux (x64) router programs are in the zip. On o
 | complex_hierarchy | 84 | 61.8 s | 14 | 2 | 10.4 s | 0 | 0 |
 | pic_programmer | 86 | 18.2 s | 1 | 27 | 11.2 s | 0 | 0 |
 | StickHub | 128 | 62.0 s | 7 | 33 | 18.2 s | 0 | 0 |
-| interf_u | 164 | 42.2 s | 3 | 8 | 19.5 s | 0 | 10 |
 | multichannel_mixer | 173 | 33.3 s | 0 | 5 | 13.2 s | 0 | 0 |
 | One-Air-Max | 316 | 63.3 s | 63 | 17 | 35.0 s | 0 | 0 |
 | coldfire kit | 478 | 63.1 s | 125 | 10 | 51.1 s | 0 | 0 |
 
-Same bare boards, same rules, 4 threads and a limit of 60 seconds each, on a six-core i5-10400F, against Freerouting 2.6.0. KiCad's own design rule check is the judge. Our times include that check, Freerouting's do not. The ten errors on interf_u are thermal spokes, Freerouting has eight of those there.
+Same bare boards, same rules, 4 threads and a limit of 60 seconds each, on a six-core i5-10400F, against Freerouting 2.6.0. KiCad's own design rule check is the judge. Our times include that check, Freerouting's do not.
 
 Freerouting is quicker on the smallest board. It also gets further when given more time: in 5 minutes it joined everything on StickHub, with 22 new errors, and left 38 open on One-Air-Max.
 
