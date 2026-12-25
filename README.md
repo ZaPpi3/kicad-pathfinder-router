@@ -10,15 +10,26 @@ No Java, no exporting and importing files.
 
 - **Have the finished board checked by a professional before production.** Mistakes are possible. A clean design rule check means the copper follows the rules you set, not that the circuit will work.
 - **Lay the important tracks by hand first**, as many as you can: power, ground returns, crystals, USB, HDMI and other fast pairs, antennas and anything analogue or sensitive. The router keeps what you have laid and works round it.
-- This is version 0.1, a beta. No board routed with it has been manufactured yet, only checked by KiCad.
+- This is version 0.1.1, a beta. No board routed with it has been manufactured yet, only checked by KiCad.
 
 ## What it does
 
 - Takes track widths, clearances and via sizes from the board's net classes, and respects board minimums, rule areas, edge clearance, hole spacing and solder mask openings.
+- Follows custom rules (`.kicad_dru`) for clearance, track width, via and hole size, edge and hole clearance, and "disallow", by net class, net name, layer, pad, area or courtyard. The report names any rule it could not follow.
 - Keeps the tracks you have already laid. It does the rest, or only the parts you select.
 - Knows about zones. Pads get a via into a ground pour, and where tracks cut a pour into pieces it joins them up again.
+- Can make room among ground stitching vias. They often wall in the pins around them, so with that box ticked they are taken out first, and each goes back afterwards unless a new track is in its place.
 - Works on boards with any number of copper layers. Inner layers that are mostly plane are left alone unless you tick them.
 - Tells you what it could not do. If a net is left open or had to be narrowed anywhere, it is named in the report.
+
+**RF nets** are laid first, on their own. By default these are the net classes with "RF" in their name, and the window has a box to choose others or none. They get
+
+- one layer and one width from pad to pad
+- no branches in mid track: the pads are joined one after another
+- other nets kept out from underneath, down to the nearest plane
+- ground vias along both sides, a track width clear and at most a tenth of a wavelength apart, where ground is poured on two layers
+
+The report says which of them changed layer or have another net crossing underneath, for want of another way. The width for the impedance you want is yours to work out and put in the net class.
 
 It also follows ordinary layout practice where there is room:
 
@@ -36,7 +47,7 @@ It also follows ordinary layout practice where there is room:
 
 - **Differential pairs and length matching.** Pairs are routed as single tracks. The report lists nets that look like pairs. Route those by hand first.
 - **Placement.** It routes what you placed. A poor placement gives a poor route.
-- **Custom rules** (`.kicad_dru`). They are not read while routing, only checked afterwards.
+- **Every kind of custom rule.** Lengths, skew, pair gaps, creepage and spacing between holes are not looked at while routing. The report lists such rules so you can check them.
 - Zones around through-hole pads can end up with fewer thermal spokes than the zone asks for. KiCad reports these as "starved thermal".
 
 ## Install
@@ -55,7 +66,9 @@ Needs KiCad 10. The Windows and Linux (x64) router programs are in the zip. On o
 4. Tick what you want:
    - **Only the nets of the selected parts and pads** routes part of the board. Select the parts before you open the window.
    - **Remove existing tracks and vias first** starts from bare. Leave it unticked to keep the tracks you have laid. Locked ones always stay.
+   - **Let ground stitching vias give way** if the board already has them. Only ground vias with no track on them are touched, and locked ones stay.
    - **Add ground vias beside signal vias** needs ground poured on two layers.
+   - **RF nets or classes** are laid first, see above. **Up to GHz** is the highest frequency on them and sets how close together their ground vias go.
    - **Layers to route on** starts with the outer layers, and inner ones that are not mostly plane.
 5. Press **Route**. The open board is not touched until the end. **Stop** ends it early and keeps what is done so far.
 6. Read the report. It names the nets it could not join and those it had to narrow, and counts any new design rule errors. Look the board over, then save it.
@@ -90,7 +103,7 @@ With KiCad's Python:
 
     python plugins/engine.py board.kicad_pcb routed.kicad_pcb --minutes 20
 
-`--strip` removes existing tracks first, `--layers F.Cu,B.Cu` chooses layers, `--nets nets.json` takes a list of net names, `--no-stitch` leaves out the ground vias beside signal vias.
+`--strip` removes existing tracks first, `--layers F.Cu,B.Cu` chooses layers, `--nets nets.json` takes a list of net names, `--no-stitch` leaves out the ground vias beside signal vias, `--give-way` lets stitching vias give way. `--rf RF_50,ANT --ghz 1.3` names the RF nets or net classes and the highest frequency; `--rf ""` means none.
 
 ## Build and test
 
@@ -99,6 +112,9 @@ With KiCad's Python:
     python tests/neck.py          # narrow only where a pin is too tight
     python tests/tight.py         # pins where a track fits only down the middle
     python tests/crystal.py OUT           # through KiCad: other nets keep out from under a crystal
+    python tests/rules.py OUT             # through KiCad: custom rules are followed
+    python tests/rf.py OUT                # through KiCad: RF nets on one layer, full width, nothing underneath
+    python tests/holes.py OUT             # through KiCad: bare rings round holes, stitching vias that give way
     python tests/uses.py DEMOS OUT        # through KiCad, with KiCad's Python and its demo boards
     python tests/habits.py BOARD...       # counts layout habits that a design rule check does not look at
     python tools/package.py       # the zip for KiCad

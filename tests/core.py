@@ -76,7 +76,23 @@ def check(seed, nets, ground=0):
     return bad == 0 and open_ == 0
 
 
+def halfway():
+    """Two vias level with the middle of a grid step: far enough from the points of the grid, 0.001 too near to the track between them."""
+    posts = [(5 - 0.599, 5.05), (5 + 0.599, 5.05)]
+    lines = ["BOARD -0.1 -0.1 103 103 0.1 1 0.3 0.25 25 0", "LAYER 0 1", f"CLASS {WIDTH} {CLEAR} {VIA} {DRILL} -1", "NET 1 0 0 A", "OUTLINE 4 0 0 10 0 10 10 0 10"]
+    lines += [f"PAD 1 1 {CLEAR} 4 4.7 {y - .3} 5.3 {y - .3} 5.3 {y + .3} 4.7 {y + .3}" for y in (3, 7)] + [f"VIA 2 1 {CLEAR} {x} {y} {VIA}" for x, y in posts]
+    with tempfile.TemporaryDirectory() as t:
+        a, b = Path(t) / "in", Path(t) / "out"
+        a.write_text("\n".join(lines) + "\n")
+        subprocess.run([str(exe), str(a), str(b), "5"], check=True, stdout=subprocess.DEVNULL)
+        out = [list(map(float, l.split()[3:])) for l in b.read_text().splitlines() if l.startswith("SEG")]
+    least = min((seg_gap((x, y), (X, Y), q, q) - w / 2 - VIA / 2 for x, y, X, Y, w in out for q in posts), default=0)
+    print(f"vias halfway between grid points: {least:.4f} from the track, {CLEAR} asked")
+    return least > CLEAR - 0.0005
+
+
 if __name__ == "__main__":
     ok = [check(s, n) for s, n in ((1, 10), (2, 25), (3, 40), (4, 40), (5, 50), (6, 50))]
     ok += [check(s, 40, 12) for s in range(7, 13)]
+    ok.append(halfway())
     sys.exit(0 if all(ok) else "FAILED")

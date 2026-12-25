@@ -32,7 +32,7 @@ const double GREED = tune("GREED", 1.3), PRES0 = tune("PRES0", 0.5), PGROW = tun
 struct P { double x, y; };
 struct Class { double hw, clr, vr, drill; int alt; };       // half width, clearance, via radius, via drill, narrower class or -1
 enum Kind { SEG, VIA, POLY, FILL };
-struct Item { Kind kind; int net, mask; double r, clr; bool pad, opening = false; vector<P> p; P lo, hi; double bare = 0; P part{1e9, 0}; int end = -1; uint8_t back = 0; };      // bare: clr without the solder mask; part: middle of the part it is on; end, back: see Lead
+struct Item { Kind kind; int net, mask; double r, clr; bool pad, opening = false; vector<P> p; P lo, hi; double bare = 0; P part{1e9, 0}; int end = -1; uint8_t back = 0; int gaps = -1; };      // bare: clr without the solder mask; part: middle of the part it is on; end, back: see Lead; gaps: row of `rows`
 
 double G = 0.1, X0 = 0, Y0 = 0, EDGE = 0.3, H2H = 0.25, VIACOST = 25;
 const double LEAN = 1.4;                        // even layers prefer across, odd ones down, so that they cross
@@ -42,6 +42,19 @@ vector<bool> routable;
 vector<float> layerCost;                        // above 1 for a layer best left whole, such as the main ground pour
 vector<Class> cls;
 vector<Item> items;
+// Custom rules: a class can have other sizes and clearances in some places. Without any, what a class comes to is the class itself.
+struct Eff { double hw, clr, vr, drill, edge; bool no; };   // no: nothing of the kind allowed there
+vector<Eff> effs;
+int NE = 0;
+vector<double> gap;                             // [a * NE + b] clearance between two of them, below 0 if they never meet
+vector<vector<uint16_t>> place;                 // [layer, or L for vias][cell], empty without custom rules
+vector<int> row;                                // [place * NC + class]
+vector<vector<double>> rows;                    // what each of effs must keep from a fixed item
+map<int, set<int>> holdsIn;                      // place -> where a straight track from it may go and still be judged as in there
+map<int, int> doubt;                            // place -> how many conditions may go either way there
+vector<vector<vector<uint16_t>>> closeBy;       // [layer or L][tile] places within reach of a brush
+const int TILE = 16;
+inline int effAt(int m, int l, int c) { return place.empty() ? m : row[place[l][c] * NC + m]; }
 map<int, string> netName;
 map<int, int> netCls;
 set<int> thin;                                  // nets with a pour to help them: may neck down from the start
@@ -49,6 +62,8 @@ struct Soft { int mask; float cost; set<int> own; vector<P> p; }; vector<Soft> s
 vector<vector<uint8_t>> guard;                  // which of those a cell is in, 0 for none
 set<int> ground;                                // poured on two layers or more: wants a via beside every via of another net
 set<int> shy;                                   // nets that should not change layer: crystals
+set<int> rf;                                    // nor should these, and they branch at pads only
+double fence = 0;                               // ground vias at most this far apart along their tracks
 vector<vector<int32_t>> hard;                   // [class * L + layer] 0 free, net = only that net, -1 nobody
 vector<vector<int32_t>> hardV;                  // [class]
 vector<vector<float>> bias;                     // standing extra cost, see walls()
@@ -156,8 +171,11 @@ Brush brush(double r) {
     }
     return b;
 }
-vector<Brush> dTT, dTV;                         // [a * NC + b]
-vector<vector<Off>> dVT, dVV;
+vector<const Brush *> dTT, dTV;                 // [a * NE + b]
+vector<const vector<Off> *> dVT, dVV;
+map<double, Brush> brushes; map<double, vector<Off>> discs;       // by radius
+const Brush *brushOf(double r) { auto it = brushes.find(r); if (it == brushes.end()) it = brushes.emplace(r, brush(r)).first; return &it->second; }
+const vector<Off> *discOf(double r) { auto it = discs.find(r); if (it == discs.end()) it = discs.emplace(r, disc(r, 0, 0)).first; return &it->second; }
 
 int clsAt(const Net &n, const Path &p, size_t i) { return i < p.slim.size() && p.slim[i] ? cls[n.c].alt : n.c; }
 int dirOf(int d) { for (int g = 0; g < 8; g++) if (d == DY[g] * W + DX[g]) return g; return -1; }
@@ -165,29 +183,41 @@ void stamp(const Net &n, int sgn) {             // every cell counts once per ne
     if (n.paths.empty()) return;
     auto &occ = in_use->occ, &occV = in_use->occV; auto &kin = in_use->kin; auto &mark = in_use->mark; auto &markv = in_use->markv;
     auto own = kin.find(n.id); vector<uint8_t> *also = nullptr;
-    auto put = [&](vector<uint8_t> &m, const vector<Off> &o, int c) {
+    int fs[64], fn = 1; const uint16_t *map_ = nullptr;      // what the class stamped for comes to near here, and the map that says where
+    auto targets = [&](int m, int l, int c) {
+        if (place.empty()) { fs[0] = m; return; }
+        const auto &by = closeBy[l][c / W / TILE * ((W + TILE - 1) / TILE) + c % W / TILE]; fn = 0;
+        for (int q : by) { int f = row[q * NC + m]; bool had = false; for (int i = 0; i < fn; i++) had |= fs[i] == f; if (!had && fn < 64) fs[fn++] = f; }
+        map_ = fn > 1 ? place[l].data() : nullptr;
+    };
+    auto put = [&](vector<uint8_t> &m, const vector<Off> &o, int c, int to, int f) {
         int x = c % W, y = c / W;
         for (Off q : o) {
             int X = x + q.dx, Y = y + q.dy; if (X < 0 || Y < 0 || X >= W || Y >= H) continue;
-            int k = Y * W + X; if (mark[k] == markv) continue;
+            int k = Y * W + X; if (mark[k] == markv || (map_ && row[map_[k] * NC + to] != f)) continue;
             mark[k] = markv; m[k] += sgn; if (also) (*also)[k] += sgn;
         }
     };
-    auto track = [&](vector<uint8_t> &m, const vector<Brush> &d, int to, int layer) {      // layer -1: all
+    auto track = [&](vector<uint8_t> &m, const vector<const Brush *> &d, int to, int layer) {      // layer -1: all
         for (auto &p : n.paths) { int g = -1, was = -1;
             for (size_t i = 0; i < p.size(); i++) {
-                int l = p[i] / N, c = p[i] % N, cl = clsAt(n, p, i); bool on = layer < 0 || l == layer; const Brush &b = d[cl * NC + to];
-                if (on) put(m, g < 0 || cl != was ? b.all : b.step[g], c);
-                g = i + 1 < p.size() && p[i + 1] / N == l ? dirOf(p[i + 1] - p[i]) : -1; was = cl;
-                if (on && g > 3) put(m, d[(cl == n.c ? cl : clsAt(n, p, i + 1)) * NC + to].mid[g], c);     // the wider of the two: conflicts() goes by that
+                int l = p[i] / N, c = p[i] % N, cl = clsAt(n, p, i), e = effAt(cl, l, c); bool on = layer < 0 || l == layer;
+                const int h = i + 1 < p.size() && p[i + 1] / N == l ? dirOf(p[i + 1] - p[i]) : -1;
+                if (on) { targets(to, layer < 0 ? L : l, c);
+                    for (int j = 0; j < fn; j++) { const Brush &b = *d[e * NE + fs[j]]; put(m, g < 0 || e != was ? b.all : b.step[g], c, to, fs[j]); }
+                    if (h > 3) { int cl2 = clsAt(n, p, i + 1), e2 = effAt(cl2, l, p[i + 1] % N);
+                        for (int j = 0; j < fn; j++) {
+                            if (place.empty()) put(m, d[(cl == n.c ? cl : cl2) * NE + fs[j]]->mid[h], c, to, fs[j]);     // the wider of the two: conflicts() goes by that
+                            else { put(m, d[e * NE + fs[j]]->mid[h], c, to, fs[j]); if (e2 != e) put(m, d[e2 * NE + fs[j]]->mid[h], c, to, fs[j]); } } } }
+                g = h; was = e;
             } }
     };
-    auto holes = [&](vector<uint8_t> &m, const vector<Off> &o) {
-        for (auto &p : n.paths) for (size_t i = 0; i + 1 < p.size(); i++) if (p[i + 1] / N != p[i] / N) put(m, o, p[i] % N); };
+    auto holes = [&](vector<uint8_t> &m, const vector<const vector<Off> *> &d, int to, int l) {
+        for (auto &p : n.paths) for (size_t i = 0; i + 1 < p.size(); i++) if (p[i + 1] / N != p[i] / N) { int c = p[i] % N, e = effAt(n.c, L, c); targets(to, l, c);
+            for (int j = 0; j < fn; j++) put(m, *d[e * NE + fs[j]], c, to, fs[j]); } };
     for (int m = 0; m < NC; m++) {
-        int k = n.c * NC + m;
-        for (int l = 0; l < L; l++) if (routable[l]) { if (own != kin.end()) also = &own->second[m * L + l]; markv++; track(occ[m * L + l], dTT, m, l); holes(occ[m * L + l], dVT[k]); }
-        also = nullptr; markv++; holes(occV[m], dVV[k]);      // holes keep apart whoever they belong to, a track may pass its own net's via
+        for (int l = 0; l < L; l++) if (routable[l]) { if (own != kin.end()) also = &own->second[m * L + l]; markv++; track(occ[m * L + l], dTT, m, l); holes(occ[m * L + l], dVT, m, l); }
+        also = nullptr; markv++; holes(occV[m], dVV, m, L);      // holes keep apart whoever they belong to, a track may pass its own net's via
         if (own != kin.end()) also = &own->second[NC * L + m];
         track(occV[m], dTV, m, -1); also = nullptr;
     }
@@ -221,7 +251,7 @@ bool astar(Search &S, double greed, const Net &n, const vector<int> &src, const 
     for (int t : dst) { node[t].goal = gver; int x = t % N % W, y = t % N / W; a = min(a, x); b = min(b, y); c = max(c, x); d = max(d, y); }
     const float lean = (float)LEAN, diag = 0.7071f * (1 + lean), fv = (float)(VIACOST * (block ? VTIDY : VFIGHT)), fg = (float)greed, fpres = (float)pres;
     float step[32][8]; for (int l = 0; l < L; l++) for (int g = 0; g < 8; g++) step[l][g] = layerCost[l] * (g > 3 ? diag : (g < 2) == (l % 2 == 0) ? 1 : lean);
-    const float viaCost = fv * (shy.count(id) ? 4 : 1);
+    const bool line = rf.count(id) > 0; const float viaCost = fv * (line ? 12 : shy.count(id) ? 4 : 1);
     auto h = [&](int node) -> float {
         if (n.toPour) return 0;
         int k = node % N, x = k % W, y = k / W, u = max({a - x, 0, x - c}), v = max({b - y, 0, y - d}), m = min(u, v);
@@ -273,6 +303,7 @@ bool astar(Search &S, double greed, const Net &n, const vector<int> &src, const 
                 const Node &t = node[v];
                 if (t.seen == gver && (t.done || t.g <= gu + base)) continue;      // cannot be bettered
                 if (joint & BESIDE[g]) base += (float)SHARP;
+                if (line && S.label[v].first == S.lver && S.ways[v]) base *= 8;      // not along its own track
                 if (t.goal == gver && ways(v) & BESIDE[BACKWARDS[g]]) base += (float)SHARP;
                 int others = oc[kk] - (mo ? mo[kk] : 0); float much = base; bool slim = false;
                 if ((hd[kk] && hd[kk] != id) || (block && others)) {       // while others can still move, only fixed copper makes it narrow
@@ -355,7 +386,7 @@ void route(Search &S, Net &n, double pres, bool fresh, bool block = false, doubl
             int k = p[i]; uint8_t w = S.label[k].first == S.lver ? S.ways[k] : 0; bool via = false;
             for (int o : {i ? p[i - 1] : -1, i + 1 < p.size() ? p[i + 1] : -1}) if (o >= 0) { if (o / N != k / N) via = true; else w |= 1 << dirOf(o - k); }
             S.label[k] = {S.lver, r}; S.ways[k] = via ? 0 : w; }        // a via's ring covers the corner
-        left[r].insert(left[r].end(), p.begin(), p.end());
+        if (!rf.count(n.id)) left[r].insert(left[r].end(), p.begin(), p.end());
         holes(p);
         return r;
     };
@@ -395,7 +426,7 @@ int conflicts(Net &n, bool addHist, int own = 0) {             // own: 1 if the 
 vector<vector<P>> outline;
 bool load(const char *file) {
     ifstream f(file); if (!f) return false;
-    string line;
+    string line; int gaps = -1; map<string, int> known; vector<vector<int>> at_;
     auto poly = [](istringstream &s, vector<P> &p) { int k = 0; s >> k; p.resize(k); for (P &q : p) s >> q.x >> q.y; };
     while (getline(f, line)) {
         istringstream s(line); string t; s >> t;
@@ -405,23 +436,46 @@ bool load(const char *file) {
         else if (t == "NET") { int id, c, few; string nm; s >> id >> c >> few; getline(s >> ws, nm); if (few & 1) shy.insert(id);
             if (few & 2) thin.insert(id);
             if (few & 4) ground.insert(id);
+            if (few & 8) rf.insert(id);
             netCls[id] = c; netName[id] = nm; }
+        else if (t == "FENCE") s >> fence;
         else if (t == "OUTLINE") { outline.emplace_back(); poly(s, outline.back()); }
-        else if (t == "PAD" || t == "SOLID" || t == "OPEN" || t == "FILL") { Item it; it.opening = t == "OPEN"; it.r = 0; it.pad = t == "PAD"; it.kind = t == "FILL" ? FILL : POLY; s >> it.net >> it.mask >> it.clr; poly(s, it.p); if (it.p.size() < 3) continue; if (!it.pad || !(s >> it.bare)) it.bare = it.clr; else if (!(s >> it.part.x >> it.part.y)) it.part = {1e9, 0}; bounds(it); items.push_back(it); }
-        else if (t == "SEG") { Item it; it.pad = false; it.kind = SEG; it.p.resize(2); s >> it.net >> it.mask >> it.clr >> it.p[0].x >> it.p[0].y >> it.p[1].x >> it.p[1].y >> it.r; it.r /= 2; bounds(it); items.push_back(it); }
-        else if (t == "VIA") { Item it; it.pad = false; it.kind = VIA; it.p.resize(1); s >> it.net >> it.mask >> it.clr >> it.p[0].x >> it.p[0].y >> it.r; it.r /= 2; bounds(it); items.push_back(it); }
+        else if (t == "PAD" || t == "SOLID" || t == "OPEN" || t == "FILL") { Item it; it.opening = t == "OPEN"; it.r = 0; it.pad = t == "PAD"; it.kind = t == "FILL" ? FILL : POLY; s >> it.net >> it.mask >> it.clr; poly(s, it.p); if (it.p.size() < 3) continue; if (!it.pad || !(s >> it.bare)) it.bare = it.clr; else if (!(s >> it.part.x >> it.part.y)) it.part = {1e9, 0}; bounds(it); it.gaps = gaps; items.push_back(it); }
+        else if (t == "SEG") { Item it; it.pad = false; it.kind = SEG; it.p.resize(2); s >> it.net >> it.mask >> it.clr >> it.p[0].x >> it.p[0].y >> it.p[1].x >> it.p[1].y >> it.r; it.r /= 2; bounds(it); it.gaps = gaps; items.push_back(it); }
+        else if (t == "VIA") { Item it; it.pad = false; it.kind = VIA; it.p.resize(1); s >> it.net >> it.mask >> it.clr >> it.p[0].x >> it.p[0].y >> it.r; it.r /= 2; bounds(it); it.gaps = gaps; items.push_back(it); }
         else if (t == "KEEP") { Item it; it.pad = false; it.kind = POLY; it.r = 0; int a, v; s >> it.mask >> a >> v; poly(s, it.p); it.net = a | v << 1; it.clr = -1; if (it.p.size() < 3) continue; bounds(it); items.push_back(it); }
         else if (t == "SOFT") { int m, k, id; float w; set<int> own; vector<P> p; s >> m >> w >> k; while (k-- > 0) s >> id, own.insert(id); poly(s, p); if (soft.size() < 255) soft.push_back({m, w, own, p}); }
         else if (t == "POUR") { int id, m; double e; vector<P> p; s >> id >> m >> e; poly(s, p); pourGap[id] = max(pourGap[id], e); auto &v = pour[id]; if (v.empty()) v.assign(N, 0); raster(p, [&](int c) { v[c] |= m; }); }
+        else if (t == "EFF") { Eff e; s >> e.hw >> e.vr >> e.drill >> e.edge >> e.no; e.hw /= 2; e.vr /= 2; e.clr = 0; effs.push_back(e); }
+        else if (t == "APART") { size_t i; double v; s >> i; while (s >> v) gap.push_back(v); }
+        else if (t == "AT") { size_t p; int e; s >> p; if (at_.size() <= p) at_.resize(p + 1); while (s >> e) at_[p].push_back(e - (int)cls.size()); }
+        else if (t == "PLACE") { int p, m; vector<P> q; s >> p >> m; poly(s, q); if (place.empty()) place.assign(L + 1, vector<uint16_t>(N, 0)); raster(q, [&](int c) { for (int l = 0; l <= L; l++) if (m >> l & 1) place[l][c] = p; }); }
+        else if (t == "REACH") { int p, q; s >> p >> doubt[p]; while (s >> q) holdsIn[p].insert(q); }
+        else if (t == "GAPS") { auto it = known.find(line); if (it == known.end()) { vector<double> v; double x; while (s >> x) v.push_back(x); it = known.emplace(line, v.empty() ? -1 : (int)rows.size()).first; if (!v.empty()) rows.push_back(v); } gaps = it->second; }
     }
-    return N > 0 && !cls.empty();
+    if (N <= 0 || cls.empty()) return false;
+    NC = cls.size();
+    if (effs.empty() || place.empty()) { effs.clear(); place.clear(); for (auto &c : cls) effs.push_back({c.hw, c.clr, c.vr, c.drill, EDGE, false}); }
+    NE = effs.size();
+    if (place.empty()) { gap.clear(); for (auto &a : effs) for (auto &b : effs) gap.push_back(max(a.clr, b.clr)); return true; }
+    if ((int)gap.size() != NE * NE) return false;
+    for (auto &v : rows) if ((int)v.size() != NE) return false;
+    for (auto &v : at_) { if (v.empty()) v = at_.back(); if ((int)v.size() != NC) return false; for (int e : v) if (e < 0 || e >= NE) return false; row.insert(row.end(), v.begin(), v.end()); }
+    for (auto &m : place) {                     // a point that fell between two of them goes with its neighbour
+        uint16_t was = 0;
+        for (int pass = 0; pass < 2; pass++) for (auto &q : m) if (q) was = q; else q = was;
+        for (auto q : m) if (!q || q >= at_.size()) return false;
+    }
+    return true;
 }
+double need(const Item &it, int e, double floor) { return max(it.gaps < 0 ? effs[e].clr : rows[it.gaps][e], floor); }      // clearance from a fixed item
 
-bool cuts(const Item &it, int c, double d, double r) {       // a diagonal step from here would pass too close
+// A step from here would pass too close. over: margin in r that a straight one may use up; map: steps to a blocked point don't count.
+bool cuts(const Item &it, int c, double d, double r, double over = 0, const vector<int32_t> *map = nullptr) {
     if (d >= hypot(r, G * 0.7072)) return false;
     P q = at(c);
-    for (int k = 4; k < 8; k++) if (dist(it, {q.x + DX[k] * G, q.y + DY[k] * G}) >= d - EPS)       // on a tie both ends go
-        for (int e = 1; e < 8; e++) if (dist(it, {q.x + DX[k] * G * e / 8, q.y + DY[k] * G * e / 8}) < r) return true;
+    for (int k = 0; k < 8; k++) if (!(map && (*map)[c + DY[k] * W + DX[k]] == -1) && dist(it, {q.x + DX[k] * G, q.y + DY[k] * G}) >= d - EPS)       // on a tie both ends go
+        for (int e = 1; e < 8; e++) if (dist(it, {q.x + DX[k] * G * e / 8, q.y + DY[k] * G * e / 8}) < (k < 4 ? r - over : r)) return true;
     return false;
 }
 
@@ -430,26 +484,32 @@ void wall(const Item &it) {
     if (it.kind == FILL) return;
     if (it.clr < 0) {                       // rule area
         near(it, reach + G, [&](int c, double d) { for (int m = 0; m < NC; m++) {
-            if (it.net & 1 && (d < cls[m].hw || cuts(it, c, d, cls[m].hw))) for (int l = 0; l < L; l++) if (it.mask >> l & 1) hard[m * L + l][c] = -1;
-            if (it.net & 2 && d < cls[m].vr) hardV[m][c] = -1; } });
+            if (it.net & 1) for (int l = 0, w = -1, no = 0; l < L; l++) if (it.mask >> l & 1 && routable[l]) { int e = effAt(m, l, c); if (e != w) w = e, no = d < effs[e].hw || cuts(it, c, d, effs[e].hw); if (no) hard[m * L + l][c] = -1; }
+            if (it.net & 2 && d < effs[effAt(m, L, c)].vr) hardV[m][c] = -1; } });
         return;
     }
-    near(it, reach + it.clr + G, [&](int c, double d) {
+    double far = reach + it.clr;
+    if (it.gaps >= 0) { far = 0; for (int e = 0; e < NE; e++) far = max(far, max(effs[e].hw, effs[e].vr + H2H) + need(it, e, it.clr)); }
+    const double slack = it.end == -1 ? M : TIGHT;
+    vector<pair<double, bool>> known;           // many classes and layers come to the same distance
+    near(it, far + G, [&](int c, double d) {
+        known.clear();
+        auto shut = [&](double r) { if (d < r) return true; if (d >= r + G * 0.7072) return false; for (auto &k : known) if (k.first == r) return k.second; known.push_back({r, cuts(it, c, d, r, slack + 0.0004)}); return known.back().second; };
         for (int m = 0; m < NC; m++) {
-            const Class &C = cls[m]; double cl = max(C.clr, it.clr) + (it.end == -1 ? M : TIGHT);
-            if (d < cl + C.hw || cuts(it, c, d, cl + C.hw)) for (int l = 0; l < L; l++) if (it.mask >> l & 1) own(hard[m * L + l][c], it.net);
-            if (d < cl + C.vr) own(hardV[m][c], it.net);
-            if ((it.pad || it.kind == VIA) && d < C.vr + max(0.0, H2H - (C.vr - C.drill / 2))) hardV[m][c] = -1;    // no via in a pad, holes apart
+            for (int l = 0, w = -1, no = 0; l < L; l++) if (it.mask >> l & 1 && routable[l]) { int e = effAt(m, l, c); if (e != w) w = e, no = shut(need(it, e, it.clr) + slack + effs[e].hw); if (no) own(hard[m * L + l][c], it.net); }
+            const int v = effAt(m, L, c); const Eff &V = effs[v];
+            if (d < need(it, v, it.clr) + slack + V.vr) own(hardV[m][c], it.net);
+            if ((it.pad || it.kind == VIA) && d < V.vr + max(0.0, H2H - (V.vr - V.drill / 2))) hardV[m][c] = -1;    // no via in a pad, holes apart
         }
     });
 }
 void walls() {
-    NC = cls.size(); auto &[occ, occV, hist, histV, kin, mark, markv] = shared; (void)kin; (void)markv;
+    auto &[occ, occV, hist, histV, kin, mark, markv] = shared; (void)kin; (void)markv;
     hard.assign(NC * L, vector<int32_t>(N, 0)); occ.assign(NC * L, vector<uint8_t>(N, 0));
     hardV.assign(NC, vector<int32_t>(N, 0)); occV.assign(NC, vector<uint8_t>(N, 0));
     bias.assign(L, vector<float>(N, 0)); histV.assign(N, 0);
     mark.assign(N, 0);
-    reach = 0; for (auto &c : cls) reach = max(reach, max(c.hw, c.vr + H2H) + c.clr);
+    reach = 0; double edge = 0; for (auto &e : effs) reach = max(reach, max(e.hw, e.vr + H2H) + e.clr), edge = max(edge, e.edge);
     for (auto &it : items) wall(it);
     // Leave the thermal spokes of pads in a pour alone where there is another way.
     for (auto &it : items) if (it.pad && pour.count(it.net)) {
@@ -476,14 +536,32 @@ void walls() {
     for (int c = 0; c < N; c++) if (!in[c]) { for (auto &h : hard) h[c] = -1; for (auto &h : hardV) h[c] = -1; }
     for (auto &o : outline) for (size_t i = 0, j = o.size() - 1; i < o.size(); j = i++) {
         Item it; it.kind = SEG; it.r = 0; it.p = {o[j], o[i]}; bounds(it);
-        near(it, reach + EDGE, [&](int c, double d) { for (int m = 0; m < NC; m++) {
-            if (d < EDGE + cls[m].hw) for (int l = 0; l < L; l++) hard[m * L + l][c] = -1;
-            if (d < EDGE + cls[m].vr) hardV[m][c] = -1; } });
+        near(it, reach + edge, [&](int c, double d) { for (int m = 0; m < NC; m++) {
+            for (int l = 0; l < L; l++) if (routable[l]) { const Eff &e = effs[effAt(m, l, c)]; if (d < e.edge + e.hw) hard[m * L + l][c] = -1; }
+            const Eff &v = effs[effAt(m, L, c)]; if (d < v.edge + v.vr) hardV[m][c] = -1; } });
     }
-    for (auto &a : cls) for (auto &b : cls) {
-        double c = max(a.clr, b.clr);
-        dTT.push_back(brush(a.hw + b.hw + c)); dTV.push_back(brush(a.hw + b.vr + c));
-        dVT.push_back(disc(a.vr + b.hw + c, 0, 0)); dVV.push_back(disc(max(a.vr + b.vr + c, a.drill / 2 + b.drill / 2 + H2H), 0, 0));
+    for (auto &o : outline) for (size_t i = 0, j = o.size() - 1; i < o.size(); j = i++) {      // round its inner corners
+        Item it; it.kind = SEG; it.r = 0; it.p = {o[j], o[i]}; bounds(it);
+        near(it, reach + edge, [&](int c, double d) { if (c < W || c >= N - W) return; for (int m = 0; m < NC; m++) for (int l = 0; l < L; l++) if (routable[l]) {
+            auto &h = hard[m * L + l]; const Eff &e = effs[effAt(m, l, c)]; if (h[c] != -1 && cuts(it, c, d, e.edge + e.hw, 0.0004, &h)) h[c] = -1; } });
+    }
+    if (place.size()) for (int m = 0; m < NC; m++) for (int c = 0; c < N; c++) { for (int l = 0; l < L; l++) if (effs[effAt(m, l, c)].no) hard[m * L + l][c] = -1; if (effs[effAt(m, L, c)].no) hardV[m][c] = -1; }
+    double most = 0;
+    for (int i = 0; i < NE; i++) for (int j = 0; j < NE; j++) {
+        const Eff &a = effs[i], &b = effs[j]; const double c = gap[i * NE + j];
+        if (c < 0) { dTT.push_back(nullptr); dTV.push_back(nullptr); dVT.push_back(nullptr); dVV.push_back(nullptr); continue; }
+        const double tt = a.hw + b.hw + c, tv = a.hw + b.vr + c, vt = a.vr + b.hw + c, vv = max(a.vr + b.vr + c, a.drill / 2 + b.drill / 2 + H2H);
+        dTT.push_back(brushOf(tt)); dTV.push_back(brushOf(tv)); dVT.push_back(discOf(vt)); dVV.push_back(discOf(vv)); most = max({most, tt, tv, vt, vv});
+    }
+    if (place.empty()) return;
+    const int tw = (W + TILE - 1) / TILE, th = (H + TILE - 1) / TILE, R = ((int)ceil(most / G) + 2) / TILE + 1;
+    closeBy.assign(L + 1, vector<vector<uint16_t>>(tw * th));
+    for (int l = 0; l <= L; l++) {
+        vector<set<uint16_t>> own_(tw * th); for (int c = 0; c < N; c++) if (!c || c % W == 0 || c % W % TILE == 0 || place[l][c] != place[l][c - 1]) own_[c / W / TILE * tw + c % W / TILE].insert(place[l][c]);
+        set<uint16_t> all; for (auto &q : own_) all.insert(q.begin(), q.end());
+        for (int y = 0; y < th; y++) for (int x = 0; x < tw; x++) { set<uint16_t> in;
+            for (int j = max(0, y - R); j <= min(th - 1, y + R) && in.size() < all.size(); j++) for (int i = max(0, x - R); i <= min(tw - 1, x + R); i++) in.insert(own_[j * tw + i].begin(), own_[j * tw + i].end());
+            closeBy[l][y * tw + x].assign(in.begin(), in.end()); }
     }
 }
 
@@ -513,22 +591,26 @@ bool addLeads(Search &S, const vector<Net> &nets) {
         for (auto &o : items) if (o.net != pin.net || o.clr < 0) if (o.kind != FILL && o.mask >> l & 1 && !(o.clr < 0 && !(o.net & 1)))
             if (o.lo.x < x.mid.x + far + 1 && o.hi.x > x.mid.x - far - 1 && o.lo.y < x.mid.y + far + 1 && o.hi.y > x.mid.y - far - 1) by.push_back(&o);
         if (x.wide >= 2) {                      // the pad under a chip: no way out but down, which is how those are cooled anyway
-            const Class &C = cls[netCls[pin.net]]; const double hole = C.vr + max(0.0, H2H - (C.vr - C.drill / 2));
-            near(pin, 0, [&](int c, double) { P q = at(c);
+            near(pin, 0, [&](int c, double) { P q = at(c); const int e = effAt(netCls[pin.net], L, c); const Eff &C = effs[e]; const double hole = C.vr + max(0.0, H2H - (C.vr - C.drill / 2));
+                if (C.no) return;
                 for (size_t j = 0, k = pin.p.size() - 1; j < pin.p.size(); k = j++) if (dseg(pin.p[j], pin.p[k], q) < C.vr) return;
                 for (size_t j = 0; j < had; j++) { auto &o = items[j]; if (j == i || o.kind == FILL || q.x < o.lo.x - 2 || q.x > o.hi.x + 2 || q.y < o.lo.y - 2 || q.y > o.hi.y + 2) continue;
-                    double d = dist(o, q); if (o.clr < 0 ? o.net & 2 && d < C.vr : (o.net != pin.net && d < max(C.clr, o.clr) + C.vr + M) || ((o.pad || o.kind == VIA) && d < hole)) return; }
+                    double d = dist(o, q); if (o.clr < 0 ? o.net & 2 && d < C.vr : (o.net != pin.net && d < need(o, e, o.clr) + C.vr + M) || ((o.pad || o.kind == VIA) && d < hole)) return; }
                 hardV[netCls[pin.net]][c] = pin.net; below = true; });
             continue;
         }
         // Where a neighbour's mask opening lies over this very pin there is no mask between them to respect.
         map<const Item *, double> room; for (auto *o : by) { double gap = 1e9; if (o->kind == POLY && o->clr >= 0) { for (P q : pin.p) gap = min(gap, dist(*o, q)); for (P q : o->p) gap = min(gap, dist(pin, q)); }
             room[o] = o->clr < 0 ? -1 : gap < o->clr ? o->bare : o->clr; }
-        Net n; n.id = pin.net; Lead got; double best = 1e9;
+        Net n; n.id = pin.net; Lead got; double best = 1e9; int own_ = 0;
         for (int cl : {netCls[pin.net], cls[netCls[pin.net]].alt}) { if (cl < 0 || best < 1e9) continue;
-            const Class &C = cls[cl]; n.c = cl;
+            const int least = cls[cl].alt >= 0 ? cls[cl].alt : cl, mine = effAt(cl, l, max(0, min(H - 1, cy)) * W + max(0, min(W - 1, cx))); const Eff &C = effs[mine]; n.c = cl;
+            if (C.no) continue;
+            const set<int> *sure = nullptr; if (place.size()) sure = &holdsIn[place[l][max(0, min(H - 1, cy)) * W + max(0, min(W - 1, cx))]];
             auto clear = [&](P a, P b) { int k = max(1, (int)ceil(hypot(b.x - a.x, b.y - a.y) / 0.01));
-                for (int j = 0; j <= k; j++) { P q{a.x + (b.x - a.x) * j / k, a.y + (b.y - a.y) * j / k}; for (auto *o : by) if (dist(*o, q) < C.hw + (o->clr < 0 ? 0 : max(C.clr, room[o]) + TIGHT)) return false; }
+                for (int j = 0; j <= k; j++) { P q{a.x + (b.x - a.x) * j / k, a.y + (b.y - a.y) * j / k}; int e = mine;
+                    if (place.size()) { int c = max(0, min(H - 1, (int)lround((q.y - Y0) / G))) * W + max(0, min(W - 1, (int)lround((q.x - X0) / G))); e = effAt(cl, l, c); if (sure && sure->count(place[l][c])) e = mine; else if (effs[e].no || effs[effAt(least, l, c)].hw > C.hw + EPS) return false; }
+                    for (auto *o : by) if (dist(*o, q) < C.hw + (o->clr < 0 ? 0 : max(need(*o, mine, room[o]), need(*o, e, room[o])) + TIGHT)) return false; }
                 return true; };
             for (int inward = 0; inward < 2 && best == 1e9; inward++) for (int way = 0; way < (x.half * 2 > 1.2 * x.wide ? 2 : 4); way++) {
                 const P u = way == 0 ? x.u : way == 1 ? P{-x.u.x, -x.u.y} : way == 2 ? P{-x.u.y, x.u.x} : P{x.u.y, -x.u.x};
@@ -542,15 +624,18 @@ bool addLeads(Search &S, const vector<Net> &nets) {
                     if (hard[cl * L + l][k] && hard[cl * L + l][k] != pin.net) continue;
                     P q = at(k); double al = (q.x - x.mid.x) * u.x + (q.y - x.mid.y) * u.y, t = fabs((q.y - x.mid.y) * u.x - (q.x - x.mid.x) * u.y); P e{x.mid.x + u.x * (al - t), x.mid.y + u.y * (al - t)};
                     if (al - t > ok) { if (!clear({x.mid.x + u.x * ok, x.mid.y + u.y * ok}, e)) break; ok = al - t; }
+                    if (t > EPS && sure && place[l][k] != place[l][max(0, min(H - 1, cy)) * W + max(0, min(W - 1, cx))]) e = x.mid;      // a jog out there would be judged by itself: one straight piece
                     if (t > EPS && !clear(e, q)) continue;
+                    if (t > EPS && e.x == x.mid.x && e.y == x.mid.y) e = q;
                     n.comps = {{l * N + k}}; if (shutIn(S, n, cl, 0)) continue;
                     uint8_t back = 0; for (int g = 0; g < 8; g++) if (-(u.x * DX[g] + u.y * DY[g]) / hypot(DX[g], DY[g]) > 0.92) back |= 1 << g;
-                    best = s; got = {pin.net, l, l * N + k, C.hw, x.mid, e, q, back}; break;
+                    best = s; own_ = mine; got = {pin.net, l, l * N + k, C.hw, x.mid, e, q, back}; break;
                 }
             }
         }
         if (best == 1e9) continue;
         Item it; it.kind = SEG; it.net = pin.net; it.mask = pin.mask; it.r = got.hw; it.clr = 0; it.pad = false; it.back = (uint8_t)got.pin;
+        if (place.size()) it.gaps = rows.size(), rows.emplace_back(gap.begin() + own_ * NE, gap.begin() + (own_ + 1) * NE);
         it.p = {got.a, got.b}; it.end = hypot(got.c.x - got.b.x, got.c.y - got.b.y) > EPS ? -2 : got.end; bounds(it); wall(it); items.push_back(it);
         if (it.end == -2) { it.p = {got.b, got.c}; it.end = got.end; bounds(it); wall(it); items.push_back(it); }
         got.pin = i; leads.push_back(got);
@@ -677,13 +762,21 @@ vector<Net> pourGaps(vector<Net> &nets) {
 
 // The return current changes layers beside the signal: a ground via within reach of every via of another net, where there is room.
 // One that serves several is worth more than one that is near.
-vector<pair<int, int>> stitch(vector<Net> &nets, int &lone) {
-    vector<pair<int, int>> out; lone = 0; auto &occV = shared.occV; if (ground.empty()) return out;
+vector<pair<int, int>> stitch(vector<Net> &nets, int &lone, int &bare) {
+    vector<pair<int, int>> out; lone = bare = 0; auto &occV = shared.occV; if (ground.empty()) return out;
     pourGaps(nets);
     const int id = *ground.begin(), c = netCls[id]; const Class &C = cls[c]; const auto &flow = flows[id];
     const double apart = max(2 * C.vr, C.drill + H2H) / G;
     // 1.2 mm, or half as far again as two vias of this size can be apart at the closest.
     vector<double> reach(NC); for (int m = 0; m < NC; m++) reach[m] = max(1.2, 1.5 * (C.vr + cls[m].vr + max(C.clr, cls[m].clr))) / G;
+    // Ground vias keep a track width clear of RF tracks.
+    vector<const Item *> line; vector<Item> laid_;
+    for (auto &n : nets) if (rf.count(n.id)) for (auto &p : n.paths) for (size_t i = 0; i + 1 < p.size(); i++) if (p[i] / N == p[i + 1] / N) {
+        size_t j = i + 1; const int d = p[j] - p[i]; while (j + 1 < p.size() && p[j + 1] - p[j] == d) j++;
+        Item it{}; it.kind = SEG; it.net = n.id; it.p = {at(p[i] % N), at(p[j] % N)}; it.r = effs[effAt(n.c, p[i] / N, p[i] % N)].hw; bounds(it); laid_.push_back(it); i = j - 1; }
+    for (auto &it : laid_) line.push_back(&it);
+    for (auto &it : items) if (it.kind == SEG && rf.count(it.net) && it.clr >= 0) line.push_back(&it);
+    auto clear = [&](P q) { for (auto *o : line) if (dseg(o->p[0], o->p[1], q) < o->r * 3 + C.vr - EPS) return false; return true; };
     vector<int> has, want; vector<double> far;
     for (auto &it : items) if (it.net == id && it.clr >= 0 && (it.kind == VIA || (it.pad && __builtin_popcount(it.mask) > 1))) has.push_back(max(0, min(H - 1, (int)lround(((it.lo.y + it.hi.y) / 2 - Y0) / G))) * W + max(0, min(W - 1, (int)lround(((it.lo.x + it.hi.x) / 2 - X0) / G))));
     for (auto &n : nets) for (auto &p : n.paths) for (size_t i = 0; i + 1 < p.size(); i++) if (p[i] / N != p[i + 1] / N) { if (n.id == id) has.push_back(p[i] % N); else want.push_back(p[i] % N), far.push_back(reach[n.c]); }
@@ -698,10 +791,36 @@ vector<pair<int, int>> stitch(vector<Net> &nets, int &lone) {
             if (d > far[i] || (hardV[c][k] && hardV[c][k] != id) || occV[c][k] || __builtin_popcount(flow[k]) < 2) continue;
             bool no = false; for (int l = 0; l < L && !guard.empty(); l++) no |= guard[l][k] && !soft[guard[l][k] - 1].own.count(id);
             for (size_t j = 0; j < out.size() && !no; j++) no = away(out[j].second, k) < apart;
-            if (no) continue;
+            if (no || !clear(at(k))) continue;
             double v = 2 - d / far[i]; for (size_t j = 0; j < want.size(); j++) if (!ok[j] && j != i && away(want[j], k) <= far[j]) v += 1;
             if (v > top) top = v, spot = k; }
         if (spot < 0) lone++; else out.push_back({id, spot}), serve(spot); }
+    if (fence <= 0) return out;
+    // Along both sides of the RF tracks.
+    struct Post { P q, a, u; double w; int side; }; vector<Post> posts;
+    const double step = fence / 2;
+    for (auto *it : line) { P a = it->p[0], b = it->p[1]; const double len = hypot(b.x - a.x, b.y - a.y); if (len < 0.3) continue;
+        const P u{(b.x - a.x) / len, (b.y - a.y) / len}; const double off = it->r * 3 + C.vr + G;
+        for (int k = 0, m = max(1, (int)ceil(len / step)); k <= m; k++) for (int side : {-1, 1}) {
+            Post t{{a.x + u.x * len * k / m - u.y * off * side, a.y + u.y * len * k / m + u.x * off * side}, a, u, it->r, side}; bool near_ = false;
+            for (auto &o : posts) near_ |= hypot(o.q.x - t.q.x, o.q.y - t.q.y) < step / 2;
+            for (auto *o : line) near_ |= dseg(o->p[0], o->p[1], t.q) < o->r * 2;       // the inside of a bend
+            if (!near_) posts.push_back(t); } }
+    auto by = [&](const Post &t, P q) { const double s = ((q.y - t.a.y) * t.u.x - (q.x - t.a.x) * t.u.y) * t.side; return s > 0 && s < t.w * 3 + C.vr + 2 && hypot(q.x - t.q.x, q.y - t.q.y) <= step; };
+    vector<char> done(posts.size(), 0);
+    auto guards = [&](int k) { for (size_t i = 0; i < posts.size(); i++) if (by(posts[i], at(k))) done[i] = 1; };
+    for (int k : has) guards(k);
+    for (auto &q : out) guards(q.second);
+    for (size_t i = 0; i < posts.size(); i++) { if (done[i]) continue;
+        double top = 0; int spot = -1; const int x = lround((posts[i].q.x - X0) / G), y = lround((posts[i].q.y - Y0) / G), R = (int)(step / G);
+        for (int Y = max(0, y - R); Y <= min(H - 1, y + R); Y++) for (int X = max(0, x - R); X <= min(W - 1, x + R); X++) {
+            const int k = Y * W + X; const P q = at(k);
+            if ((hardV[c][k] && hardV[c][k] != id) || occV[c][k] || __builtin_popcount(flow[k]) < 2 || !by(posts[i], q)) continue;
+            bool no = false; for (size_t j = 0; j < out.size() && !no; j++) no = away(out[j].second, k) < apart;
+            if (no || !clear(q)) continue;
+            double v = 2 - hypot(q.x - posts[i].q.x, q.y - posts[i].q.y) / step; for (size_t j = 0; j < posts.size(); j++) if (!done[j] && j != i && by(posts[j], q)) v += 0.5;
+            if (v > top) top = v, spot = k; }
+        if (spot < 0) bare++; else out.push_back({id, spot}), guards(spot); }
     return out;
 }
 
@@ -896,12 +1015,14 @@ int main(int argc, char **argv) {
     ofstream o(argv[2]); o << fixed << setprecision(6);
     double len = 0; int vias = 0, miss = 0;
     for (size_t i = 0; i < nets.size(); i++) {
-        const Net &n = nets[i]; const Class &C = cls[n.c];
+        const Net &n = nets[i]; set<int> drilled;     // branches can meet at one via on different layers
         for (auto &p : n.paths) for (size_t i = 0; i + 1 < p.size();) {
             P a = at(p[i] % N); int l = p[i] / N;
-            if (p[i + 1] / N != l) { o << "VIA " << n.id << " " << a.x << " " << a.y << " " << C.vr * 2 << " " << C.drill << "\n"; vias++; i++; continue; }
-            auto hw = [&](size_t k) { return min(cls[clsAt(n, p, k)].hw, cls[clsAt(n, p, k + 1)].hw); };
-            int d = p[i + 1] - p[i]; size_t j = i + 1; while (j + 1 < p.size() && p[j + 1] - p[j] == d && hw(j) == hw(i)) j++;
+            if (p[i + 1] / N != l) { if (!drilled.insert(p[i] % N).second) { i++; continue; } const Eff &C = effs[effAt(n.c, L, p[i] % N)]; o << "VIA " << n.id << " " << a.x << " " << a.y << " " << C.vr * 2 << " " << C.drill << "\n"; vias++; i++; continue; }
+            auto hw = [&](size_t k) { return min(effs[effAt(clsAt(n, p, k), l, p[k] % N)].hw, effs[effAt(clsAt(n, p, k + 1), l, p[k + 1] % N)].hw); };
+            // Which rules a step comes under: at a border the side that is sure, the points on the doubtful side obey both.
+            auto rule = [&](size_t k) { int a = p[k] % N, b = p[k + 1] % N, e = effAt(n.c, l, a), f = effAt(n.c, l, b); if (e == f) return e; int x = doubt[place[l][a]], y = doubt[place[l][b]]; return x < y ? e : y < x ? f : -1 - (int)k; };
+            int d = p[i + 1] - p[i]; size_t j = i + 1; while (j + 1 < p.size() && p[j + 1] - p[j] == d && hw(j) == hw(i) && rule(j) == rule(i)) j++;      // a rule can judge a whole piece by where one end of it is
             P b = at(p[j] % N); o << "SEG " << n.id << " " << l << " " << a.x << " " << a.y << " " << b.x << " " << b.y << " " << hw(i) * 2 << "\n"; len += hypot(a.x - b.x, a.y - b.y); i = j;
         }
         if (n.missing) { miss += n.missing; o << "MISSING " << n.id << " " << n.missing << "\n"; }
@@ -919,8 +1040,9 @@ int main(int argc, char **argv) {
     for (auto &it : items) if (it.pad && shutPins.count(it.net)) {
         P m = axis(it).mid; int c = (int)lround((m.y - Y0) / G) * W + (int)lround((m.x - X0) / G);
         for (int l = 0; l < L; l++) if (it.mask >> l & 1 && shutPins[it.net].count(l * N + c)) { o << "SHUT " << it.net << " " << m.x << " " << m.y << "\n"; break; } }
-    if (!joinMode) { int lone; auto s = stitch(nets, lone); for (auto &q : s) { P a = at(q.second); const Class &C = cls[netCls[q.first]]; o << "STITCH " << q.first << " " << a.x << " " << a.y << " " << C.vr * 2 << " " << C.drill << "\n"; }
-        if (lone) o << "LONE " << lone << "\n"; }
+    if (!joinMode) { int lone, bare; auto s = stitch(nets, lone, bare); for (auto &q : s) { P a = at(q.second); const Eff &C = effs[effAt(netCls[q.first], L, q.second)]; o << "STITCH " << q.first << " " << a.x << " " << a.y << " " << C.vr * 2 << " " << C.drill << "\n"; }
+        if (lone) o << "LONE " << lone << "\n";
+        if (bare) o << "BARE " << bare << "\n"; }
     if (!joinMode && open) o << "CUT " << open << "\n";
     printf("DONE %d %d %.0f %d %.1f\n", joins - miss, joins, len, vias, el());
 }

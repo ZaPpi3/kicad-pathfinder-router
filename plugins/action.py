@@ -5,6 +5,7 @@ import json, os, re, shutil, subprocess, sys, tempfile, threading, time
 from pathlib import Path
 import pcbnew
 import wx
+from . import engine
 
 HERE = Path(__file__).resolve().parent
 TITLE = "Pathfinder Router"
@@ -33,10 +34,17 @@ class Window(wx.Dialog):
         self.clear = wx.CheckBox(self, label="Remove existing tracks and vias first (locked ones stay)")
         self.stitch = wx.CheckBox(self, label="Add ground vias beside signal vias (needs ground poured on two layers)")
         self.stitch.SetValue(True)
+        self.yield_ = wx.CheckBox(self, label="Let ground stitching vias give way (put back where there is room)")
+        self.yield_.SetToolTip("Ground vias with no track on them are taken out first. After routing, each goes back unless a new track is in its place. Locked ones stay.")
+        rf = sorted({k for n in board.GetNetInfo().NetsByNetcode().values() for k in (n.GetNetClassSlow() if hasattr(n, "GetNetClassSlow") else n.GetNetClass()).GetName().split(",") if engine.is_rf(k)})
+        self.rf = wx.TextCtrl(self, value=", ".join(rf))
+        self.rf.SetToolTip("Net classes or nets, with commas between. They are laid first: one layer, full width, no branches between pads, others kept out from underneath, ground vias alongside.")
+        self.ghz = wx.SpinCtrlDouble(self, min=0.1, max=30, initial=2.4, inc=0.1); self.ghz.SetDigits(1)
+        self.ghz.SetToolTip("The highest frequency on them. Ground vias go along them at most a tenth of a wavelength apart.")
         self.layers = wx.CheckListBox(self, choices=[board.GetLayerName(l) for l in self.cu], size=(-1, min(6, len(self.cu)) * 24 + 8))
         for i, on in enumerate(self.usual()):
             self.layers.Check(i, on)
-        self.stage = wx.StaticText(self, label="Track widths, clearances and vias come from the board's net classes.\nExisting tracks are kept and routed around.")
+        self.stage = wx.StaticText(self, label="Track widths, clearances and vias come from the board's net classes and custom rules.\nExisting tracks are kept and routed around.")
         self.bar = wx.Gauge(self, range=100)
         self.clock = wx.StaticText(self, label="")
         self.timer = wx.Timer(self)
@@ -47,10 +55,13 @@ class Window(wx.Dialog):
         row = wx.BoxSizer(wx.HORIZONTAL)
         row.Add(wx.StaticText(self, label="Time limit in minutes (stops sooner when everything is joined)"), 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 8)
         row.Add(self.limit)
+        radio = wx.BoxSizer(wx.HORIZONTAL)
+        radio.Add(wx.StaticText(self, label="RF nets or classes"), 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 8); radio.Add(self.rf, 1, wx.RIGHT, 8)
+        radio.Add(wx.StaticText(self, label="up to GHz"), 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 8); radio.Add(self.ghz)
         buttons = wx.BoxSizer(wx.HORIZONTAL)
         buttons.AddStretchSpacer(); buttons.Add(self.go, 0, wx.RIGHT, 8); buttons.Add(self.close)
         s = wx.BoxSizer(wx.VERTICAL)
-        for w in (row, self.only, self.clear, self.stitch, wx.StaticText(self, label="Layers to route on"), self.layers, self.stage, self.bar, self.clock, buttons):
+        for w in (row, self.only, self.clear, self.yield_, self.stitch, radio, wx.StaticText(self, label="Layers to route on"), self.layers, self.stage, self.bar, self.clock, buttons):
             s.Add(w, 1 if w is self.stage else 0, wx.EXPAND | wx.ALL, 8)
         self.SetSizerAndFit(s)
         self.SetSize((460, max(420, self.GetSize().y)))
@@ -93,7 +104,10 @@ class Window(wx.Dialog):
             cmd.append("--strip")
         if not self.stitch.GetValue():
             cmd.append("--no-stitch")
-        for w in (self.go, self.limit, self.only, self.clear, self.stitch, self.layers):
+        if self.yield_.GetValue():
+            cmd.append("--give-way")
+        cmd += ["--rf", self.rf.GetValue().strip(), "--ghz", f"{self.ghz.GetValue():.1f}"]
+        for w in (self.go, self.limit, self.only, self.clear, self.yield_, self.stitch, self.rf, self.ghz, self.layers):
             w.Disable()
         self.close.SetLabel("Stop")
         self.began, self.last = time.time(), ""
@@ -162,10 +176,12 @@ class Window(wx.Dialog):
 
 def place(board, res, clear):
     """Put the finished tracks on the open board, in one group that can be deleted in one go."""
-    from . import engine
     if clear:
         for t in [t for t in board.GetTracks() if not t.IsLocked()]:
             board.Delete(t)
+    off = set(res["off"])
+    for t in [t for t in board.GetTracks() if off and t.m_Uuid.AsString() in off]:
+        board.Delete(t)
     group = pcbnew.PCB_GROUP(board)
     group.SetName(TITLE + time.strftime(" %Y-%m-%d %H:%M"))
     board.Add(group)
@@ -195,18 +211,33 @@ def report(res):
         pins = sorted({p for v in res["shut"].values() for p in v})
         if pins:
             lines.append("No track of the net class width and clearance fits out of these pins: " + ", ".join(pins[:20]) + (" and more." if len(pins) > 20 else ".") + " A narrower track or a smaller clearance for their nets would let them out.")
+            if res["loose"] and not res["lifted"]:
+                lines.append(f"There are {res['loose']} ground stitching vias on the board, and some may be in the way. Try again with \"Let ground stitching vias give way\" ticked.")
         if res["spare"]:
             lines.append("Layers not routed on: " + ", ".join(res["spare"]) + ". Ticking one or two of them gives more room, at the cost of cutting into any plane there.")
+    some = lambda v, n=12: ", ".join(v[:n]) + (" and more" if len(v) > n else "")
+    r = res.get("rules")
+    if r:
+        lines.append(f"Custom rules followed: {r['followed']}." + (f" Not looked at while routing, so check these yourself (lengths, pairs, spacing of holes): {some(r['skipped'])}." if r["skipped"] else "")
+                     + (f" Partly understood, taken at their strictest: {some(r['vague'])}." if r["vague"] else ""))
+    r = res.get("rf")
+    if r:
+        faults = [f"changed layer: {some(r['vias'])}"] * bool(r["vias"]) + [f"have another net crossing them on the next layer: {some(r['crossed'])}"] * bool(r["crossed"])
+        lines.append((f"RF nets laid first: {len(r['nets'])}. " if r["nets"] else "RF nets: ") + ("These " + "; these ".join(faults) + "." if faults else "None changes layer or has another net crossing underneath.")
+                     + (f" At {r['bare']} places there was no room for a ground via within {r['fence']:g} mm." if r["bare"] else "")
+                     + (f" Ground copper is best kept a track width away, their clearance is less than that: {some(r['close'])}." if r["close"] else ""))
     for ref, nets in res["under"].items():
         lines.append(f"Under the crystal {ref}, for want of another way: " + ", ".join(nets[:12]) + ".")
     if res["stitched"]:
-        lines.append(f"Ground vias added beside signal vias: {res['stitched']}." + (f" {res['lone']} signal vias had no room for one." if res["lone"] else ""))
+        lines.append(f"Ground vias added beside signal vias{' and along RF tracks' if res.get('rf') else ''}: {res['stitched']}." + (f" Signal vias with no room for one: {res['lone']}." if res["lone"] else ""))
+    if res["lifted"]:
+        lines.append(f"Ground stitching vias taken out: {res['lifted']}. Put back: {res['lifted'] - len(res['off'])}.")
     if res["narrow"]:
         lines.append("Narrower than their net class in places, to get to tight pins: " + ", ".join(f"{n} ({v:g} mm)" for n, v in sorted(res["narrow"].items(), key=lambda q: -q[1])[:12]) + ".")
     if res["pairs"]:
         lines.append("These look like differential pairs. They were routed as single tracks, so check them or route them by hand first: "
                      + ", ".join(p[0].rstrip("+Pp") or p[0] for p in res["pairs"][:10]) + ".")
-    return "\n\n".join(lines)
+    return "\n\n".join(lines).replace("{slash}", "/")
 
 
 class PathfinderRouter(pcbnew.ActionPlugin):

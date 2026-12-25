@@ -5,7 +5,7 @@
     python engine.py BOARD.kicad_pcb OUT.kicad_pcb [--time 120] [--grid 0.1] [--nets nets.json]
                      [--layers F.Cu,B.Cu] [--strip] [--result result.json] [--stop FILE]
 """
-import argparse, json, math, os, re, shutil, subprocess, sys, tempfile, threading, time
+import argparse, itertools, json, math, os, re, shutil, subprocess, sys, tempfile, threading, time
 from collections import Counter
 from pathlib import Path
 import pcbnew
@@ -15,6 +15,10 @@ if __name__ == "__main__":
     wx.DisableAsserts()                         # and so does anything KiCad finds odd about a board
 
 HERE = Path(__file__).resolve().parent
+try:
+    from . import places
+except ImportError:                             # run as a program
+    import places
 MM = pcbnew.ToMM
 MASKS = pcbnew.ERROR_OUTSIDE
 ERR = pcbnew.FromMM(0.005)
@@ -79,6 +83,10 @@ def polys(s):
         yield [(MM(o.CPoint(k).x), MM(o.CPoint(k).y)) for k in range(o.PointCount())]
 
 
+def is_rf(netclass):
+    return re.search(r"(?<![A-Za-z])RF(?![A-Za-z])", netclass, re.I) is not None
+
+
 def fmt(pts):
     return f"{len(pts)} " + " ".join(f"{x:.4f} {y:.4f}" for x, y in pts)
 
@@ -90,9 +98,9 @@ def shape(it, layer):
 
 
 class Exporter:
-    def __init__(self, b, args, nets):
-        self.b, self.args, self.nets, self._grid = b, args, nets, None
-        self._pads, self.partial = {}, set()
+    def __init__(self, b, args, nets, custom=None):
+        self.b, self.args, self.nets, self._grid, self.custom, self.P = b, args, nets, None, custom, None
+        self._pads, self.partial, self.focus = {}, set(), None
         self.cu = list(b.GetEnabledLayers().CuStack())
         self.ds = b.GetDesignSettings()
         o = pcbnew.SHAPE_POLY_SET()
@@ -136,11 +144,19 @@ class Exporter:
             self.routed = [l for l in self.cu if l in outer or (b.GetLayerType(l) != pcbnew.LT_POWER and planes.get(l, 0) < 0.5 * area)]
         self.classes()
         self.find_crystals()
+        self.find_rf()
         ground = Counter(n for n, _ in {(z.GetNetCode(), l) for z in self.pours if "GND" in z.GetNetname().upper() for l in self.cu if z.IsOnLayer(l)})
         self.ground = {n for n, k in ground.most_common(1) if k > 1 and n in self.of and not args.no_stitch}
 
     def classes(self):
         d, self.cls, self.of = self.ds, [], {}
+        if self.custom:
+            wanted = [c for c, n in self.b.GetNetInfo().NetsByNetcode().items() if c > 0 and (self.nets is None or n.GetNetname() in self.nets)]
+            if not wanted:
+                raise SystemExit("ERROR nothing to route")
+            self.P = places.Places(self.b, self.custom, self.cu, wanted, self.box)
+            self.cls, self.of = self.P.classes(), {c: self.P.of_sig[self.P.sig_of[c]] for c in wanted}
+            return
         floor = MM(d.m_TrackMinWidth) or 0.15
         keys = {}
 
@@ -163,6 +179,10 @@ class Exporter:
         if not self.of:
             raise SystemExit("ERROR nothing to route")
 
+    def full(self, it):
+        """The width a track of ours should have where it is."""
+        return self.P.sizes(self.P.item(it["track"], it["layer"]))[0] if self.P else self.cls[self.of[it["net"]]][0]
+
     def weight(self, layer):
         """Of two outer layers with ground poured on both, keep tracks off the one with fewer parts: it is the return path."""
         ground = [l for l in self.routed if any(z.IsOnLayer(l) and "GND" in z.GetNetname().upper() for z in self.pours)]
@@ -181,6 +201,56 @@ class Exporter:
                 self.crystal_nets |= nets
                 own = {p.GetNetCode() for p in fp.Pads() if p.GetNetCode() > 0}
                 self.crystals.append((fp.GetReference(), own, box(fp, 0), box(fp, pcbnew.FromMM(0.5))))
+
+    def find_rf(self):
+        """Nets to treat as transmission lines: named by the user, or by default those in a net class with RF in its name."""
+        ask = self.args.rf
+        names = [a.strip() for a in (ask or "").split(",") if a.strip()]
+        self.rf = set()
+        for c, net in self.b.GetNetInfo().NetsByNetcode().items():
+            if c <= 0 or any(z.GetNetCode() == c for z in self.pours):
+                continue
+            kinds = (net.GetNetClassSlow() if hasattr(net, "GetNetClassSlow") else net.GetNetClass()).GetName().split(",")
+            if any(map(is_rf, kinds)) if ask is None else any(places.like(k, a) for a in names for k in kinds + [net.GetNetname()]):
+                self.rf.add(c)
+        self.fence = min(20, max(2, 14.5 / max(self.args.ghz, 0.1)))        # a tenth of a wavelength in FR4
+
+    def beside_rf(self):
+        """Areas round and under the RF tracks on the board, for others to stay out of: [(layer mask, cost, polygon)]"""
+        near, under = {}, {}
+        for t in self.b.GetTracks():
+            if t.GetNetCode() not in self.rf or t.Type() == pcbnew.PCB_VIA_T:
+                continue
+            i, s = self.cu.index(t.GetLayer()), pcbnew.SHAPE_POLY_SET()
+            t.TransformShapeToPolygon(s, t.GetLayer(), t.GetWidth(), ERR, MASKS)
+            s.ClearArcs()
+            near.setdefault(i, pcbnew.SHAPE_POLY_SET()).BooleanAdd(s)
+            for way in (-1, 1):                         # down to the first plane, that one shields what is behind it
+                j = i + way
+                while 0 <= j < len(self.cu) and self.cu[j] in self.routed:
+                    under.setdefault(j, pcbnew.SHAPE_POLY_SET()).BooleanAdd(s)
+                    j += way
+        out = []
+        for cost, areas in ((4, near), (40, under)):
+            for i, s in areas.items():
+                s.Fracture()
+                out += [(1 << i, cost, q) for q in polys(s)]
+        return out
+
+    def rf_report(self, items):
+        """What came out less than ideal: {what: names}"""
+        name = lambda n: self.b.FindNet(n).GetNetname()
+        vias = sorted({name(it["net"]) for it in items if "via" in it and it["net"] in self.rf})
+        crossed = set()
+        lines = [t for t in self.b.GetTracks() if t.GetNetCode() in self.rf and t.Type() != pcbnew.PCB_VIA_T]
+        others = [it["track"] for it in items if "seg" in it and it["net"] not in self.rf]
+        for t in lines:
+            i, sh, bb = self.cu.index(t.GetLayer()), t.GetEffectiveShape(t.GetLayer()), t.GetBoundingBox()
+            open_ = {self.cu[j] for way in (range(i - 1, -1, -1), range(i + 1, len(self.cu))) for j in itertools.takewhile(lambda j: self.cu[j] in self.routed, way)}
+            if any(o.GetLayer() in open_ and bb.Intersects(o.GetBoundingBox()) and sh.Collide(o.GetEffectiveShape(o.GetLayer()), 0) for o in others):
+                crossed.add(name(t.GetNetCode()))
+        close = sorted({k for c in self.rf & set(self.of) for k in [name(c)] if self.cls[self.of[c]][1] < self.cls[self.of[c]][0] - 0.001})
+        return {"nets": sorted(map(name, self.rf & set(self.of))), "vias": vias, "crossed": sorted(crossed), "close": close, "fence": round(self.fence, 1), "bare": getattr(self, "bare", 0)}
 
     def beneath(self, items):
         """Strangers' tracks and vias that had no other way than past under a crystal: {crystal: nets}"""
@@ -218,7 +288,7 @@ class Exporter:
                 continue
             c = self.cls[self.of[p.GetNetCode()]]
             c = self.cls[c[4]] if c[4] >= 0 else c
-            near = [(box[j], c[0] / 2 + max(c[1], MM(pads[j].GetOwnClearance(pcbnew.F_Cu))) - 0.0002) for j in cells.get((int(at[i][0]), int(at[i][1])), ())
+            near = [(box[j], (self.P.pins(p, pads[j]) if self.P else c[0] / 2 + max(c[1], MM(pads[j].GetOwnClearance(pcbnew.F_Cu)))) - 0.0002) for j in cells.get((int(at[i][0]), int(at[i][1])), ())
                     if j != i and layers[i] & layers[j] and pads[j].GetNetCode() != p.GetNetCode()]
             if near:
                 tight.append((box[i], near))
@@ -283,23 +353,44 @@ class Exporter:
         out.append(f"BOARD {x0:.4f} {y0:.4f} {w} {h} {g} {len(cu)} {max(MM(d.m_CopperEdgeClearance), 0.01):.4f} {MM(d.m_HoleToHoleMin):.4f} {2.5 / g:.2f} {int(join)}")
         out += [f"LAYER {cu.index(l)} {self.weight(l):.2f}" for l in self.routed]
         out += ["CLASS " + " ".join(map(str, c)) for c in self.cls]
+        P = self.P
+        out += P.lines() if P else []
+        def put(kind, it, mask, clr, rest, floor=0, hole=False, net=None):
+            """One fixed item. With custom rules what it keeps clear depends on who comes near, else it is just clr."""
+            net = net or it.GetNetCode() or -1
+            if not P:
+                out.append(f"{kind} {net} {mask} {clr:.4f} {rest}")
+                return
+            row = {}
+            for i, l in enumerate(cu):
+                if mask >> i & 1:
+                    k = P.room(it, l, hole)
+                    row[k] = row.get(k, 0) | 1 << i
+            out.extend(f"{k}\n{kind} {net} {m} {floor:.4f} {rest}" for k, m in row.items())
         names = b.GetNetInfo().NetsByNetcode()
-        out += [f"NET {n} {c} {int(n in self.crystal_nets) + 2 * int(n in self.partial) + 4 * int(n in self.ground)} {names[n].GetNetname()}" for n, c in self.of.items()]
+        out += [f"NET {n} {c} {int(n in self.crystal_nets) + 2 * int(n in self.partial) + 4 * int(n in self.ground) + 8 * int(n in self.rf)} {names[n].GetNetname()}" for n, c in self.of.items() if self.focus is None or n in self.focus]
         out += [f"SOFT {every} 150 {len(own)} {' '.join(map(str, sorted(own)))} {fmt(q)}" for _, own, _, s in self.crystals for q in polys(s)]
+        if self.rf and self.focus is None:
+            out.append(f"FENCE {self.fence:.2f}")
+            out += [f"SOFT {m} {cost} {len(self.rf)} {' '.join(map(str, sorted(self.rf)))} {fmt(q)}" for m, cost, q in self.beside_rf()]
         out += ["OUTLINE " + fmt(r) for r in self.outline]
         for fp in b.GetFootprints():
             at = [p.GetPosition() for p in fp.Pads()]
             mid = f"{MM((min(q.x for q in at) + max(q.x for q in at)) / 2):.4f} {MM((min(q.y for q in at) + max(q.y for q in at)) / 2):.4f}" if at else ""
             for p in fp.Pads():
-                if p.GetDrillSize().x and p.GetAttribute() == pcbnew.PAD_ATTRIB_NPTH:
+                bare = p.GetDrillSize().x and p.GetAttribute() == pcbnew.PAD_ATTRIB_NPTH
+                if bare:
                     s = pcbnew.SHAPE_POLY_SET()
                     p.TransformHoleToPolygon(s, 0, ERR, MASKS)
-                    out += [f"PAD -1 {every} {max(MM(d.m_HoleClearance), MM(p.GetOwnClearance(pcbnew.F_Cu))):.4f} {fmt(q)}" for q in polys(s)]
-                    continue
-                if p.GetDrillSize().x:                  # a hole can want more room than its thin ring
+                    for q in polys(s):
+                        put("PAD", p, every, max(MM(d.m_HoleClearance), MM(p.GetOwnClearance(pcbnew.F_Cu))), fmt(q), hole=True, net=-1)
+                    if p.GetSize().x <= p.GetDrillSize().x and p.GetSize().y <= p.GetDrillSize().y:
+                        continue                        # else there is copper round it, of no net
+                elif p.GetDrillSize().x:                # a hole can want more room than its thin ring
                     s = pcbnew.SHAPE_POLY_SET()
                     p.TransformHoleToPolygon(s, 0, ERR, MASKS)
-                    out += [f"PAD {p.GetNetCode() or -1} {every} {MM(d.m_HoleClearance):.4f} {fmt(q)}" for q in polys(s)]
+                    for q in polys(s):
+                        put("PAD", p, every, MM(d.m_HoleClearance), fmt(q), hole=True)
                 same = {}
                 for i, l in enumerate(cu):
                     if p.IsOnLayer(l):
@@ -307,9 +398,10 @@ class Exporter:
                             same[fmt(q)] = same.get(fmt(q), 0) | 1 << i
                 side = pcbnew.F_Cu if p.IsOnLayer(pcbnew.F_Cu) else pcbnew.B_Cu
                 own = MM(p.GetOwnClearance(side))
-                clr = max(own, MM(p.GetSolderMaskExpansion(side) + d.m_SolderMaskToCopperClearance) + 0.005)    # not under the mask opening
+                mask = MM(p.GetSolderMaskExpansion(side) + d.m_SolderMaskToCopperClearance) + 0.005     # not under the mask opening
                 for q, m in same.items():
-                    out.append(f"PAD {p.GetNetCode() or -1} {m} {clr:.4f} {q} {own:.4f} {mid}")
+                    put("PAD", p, m, max(own, mask), f"{q} {0 if P else own:.4f} {mid}", max(mask, 0))
+        out += ["GAPS"] if P else []
         for it in list(b.GetDrawings()) + [g_ for fp in b.GetFootprints() for g_ in fp.GraphicalItems()]:
             for m, l in ((pcbnew.F_Mask, pcbnew.F_Cu), (pcbnew.B_Mask, pcbnew.B_Cu)):
                 if it.IsOnLayer(m):                     # copper is bare there: only the net whose pads it opens
@@ -328,20 +420,26 @@ class Exporter:
                             q.ClearArcs()
                             q.Inflate(pcbnew.FromMM(0.25), pcbnew.CORNER_STRATEGY_ROUND_ALL_CORNERS, ERR)
                             s.BooleanSubtract(q)
+                if P:
+                    out.append(P.room(it, it.GetLayer()))
                 out += [f"SOLID {net or -1} {1 << cu.index(it.GetLayer())} {MM(d.m_MinClearance):.4f} {fmt(q)}" for q in polys(s)]
+                out += ["GAPS"] if P else []
         for t in b.GetTracks():
-            net, clr = t.GetNetCode() or -1, MM(t.GetOwnClearance(t.GetLayer()))
+            clr = MM(t.GetOwnClearance(t.GetLayer()))
             if t.Type() == pcbnew.PCB_VIA_T:
                 p = t.GetPosition()
-                out.append(f"VIA {net} {self.mask(t)} {clr:.4f} {MM(p.x):.4f} {MM(p.y):.4f} {MM(t.GetWidth(pcbnew.F_Cu)):.4f}")
+                put("VIA", t, self.mask(t), clr, f"{MM(p.x):.4f} {MM(p.y):.4f} {MM(t.GetWidth(pcbnew.F_Cu)):.4f}")
                 continue
             if t.Type() == pcbnew.PCB_ARC_T:
-                out += [f"SOLID {net} {self.mask(t)} {clr:.4f} {fmt(q)}" for q in polys(shape(t, t.GetLayer()))]
+                for q in polys(shape(t, t.GetLayer())):
+                    put("SOLID", t, self.mask(t), clr, fmt(q))
                 continue
             s, e = t.GetStart(), t.GetEnd()
-            out.append(f"SEG {net} {self.mask(t)} {clr:.4f} {MM(s.x):.4f} {MM(s.y):.4f} {MM(e.x):.4f} {MM(e.y):.4f} {MM(t.GetWidth()):.4f}")
+            put("SEG", t, self.mask(t), clr, f"{MM(s.x):.4f} {MM(s.y):.4f} {MM(e.x):.4f} {MM(e.y):.4f} {MM(t.GetWidth()):.4f}")
         for z in self.solid if not join else ():
-            out += [f"SOLID {z.GetNetCode() or -1} {self.mask(z)} {MM(z.GetOwnClearance(z.GetFirstLayer())):.4f} {fmt(q)}" for q in polys(z.Outline())]
+            for q in polys(z.Outline()):
+                put("SOLID", z, self.mask(z), MM(z.GetOwnClearance(z.GetFirstLayer())), fmt(q))
+        out += ["GAPS"] if P else []
         for z in self.rules:
             if z.GetDoNotAllowTracks() or z.GetDoNotAllowVias():
                 out += [f"KEEP {self.mask(z)} {int(z.GetDoNotAllowTracks())} {int(z.GetDoNotAllowVias())} {fmt(q)}" for q in polys(z.Outline())]
@@ -441,6 +539,8 @@ def run(exe, ex, tmp, secs, stop, join=False):
                 ex.shut.append((net, float(f[2]), float(f[3])))
         elif f[0] == "LONE":                            # vias too crowded for a ground via beside them
             ex.lone = net
+        elif f[0] == "BARE":
+            ex.bare = net
         elif f[0] == "NARROW":
             narrow.append(net)
         else:
@@ -465,7 +565,7 @@ def widen(ex, items, nets):
     """Pieces that came out narrower than their class, each as wide as its neighbours allow. Returns [(item, old width)]."""
     b, ds, step, grid, done = ex.b, ex.ds, pcbnew.FromMM(2), {}, []
     cells = lambda bb: ((x, y) for x in range(bb.GetLeft() // step, bb.GetRight() // step + 1) for y in range(bb.GetTop() // step, bb.GetBottom() // step + 1))
-    todo = [it for it in items if "seg" in it and it["net"] in nets and it["seg"][4] < ex.cls[ex.of[it["net"]]][0] - 0.001]
+    todo = [it for it in items if "seg" in it and it["net"] in nets and it["seg"][4] < ex.full(it) - 0.001]
     if not todo:
         return done
     def put(o, l, shape, bb, gap, net):
@@ -474,7 +574,7 @@ def widen(ex, items, nets):
     for o in list(b.GetTracks()) + [p for fp in b.GetFootprints() for p in fp.Pads()]:
         for l in ex.cu:
             if o.IsOnLayer(l):
-                put(o, l, o.GetEffectiveShape(l), o.GetBoundingBox(), max(o.GetOwnClearance(l), ds.m_MinClearance), o.GetNetCode())
+                put(o, l, whole(o, l), o.GetBoundingBox(), 0 if ex.P else max(o.GetOwnClearance(l), ds.m_MinClearance), o.GetNetCode())
             if o.HasHole():
                 put(o, l, o.GetEffectiveHoleShape(), o.GetBoundingBox(), ds.m_HoleClearance, o.GetNetCode())
     for d in [d for d in b.GetDrawings()] + [g for fp in b.GetFootprints() for g in fp.GraphicalItems()]:
@@ -484,16 +584,18 @@ def widen(ex, items, nets):
     zones = list(b.Zones()) + [z for fp in b.GetFootprints() for z in fp.Zones()]
     walls = [z for z in zones if z.GetIsRuleArea() and z.GetDoNotAllowTracks()]
     for it in todo:
-        t, (full, gap) = it["track"], ex.cls[ex.of[it["net"]]][:2]
+        t, full, gap = it["track"], ex.full(it), ex.cls[ex.of[it["net"]]][1]
         l, had, bb = t.GetLayer(), t.GetWidth(), t.GetBoundingBox()
-        bb.Inflate(pcbnew.FromMM(full / 2 + 0.5))
+        bb.Inflate(pcbnew.FromMM(full / 2 + max(0.5, gap, ex.P.most if ex.P else 0)))
+        me = ex.P and ex.P.item(t, l)
+        apart = lambda q: max(q[2], pcbnew.FromMM(ex.P.need(me, q[3], l) if ex.P else gap)) if not ex.P or q[3].Type() in (pcbnew.PCB_TRACE_T, pcbnew.PCB_ARC_T, pcbnew.PCB_VIA_T, pcbnew.PCB_PAD_T) else q[2]
         by = {id(q[1]): q for c in cells(bb) for q in grid.get((l,) + c, []) if q[0] != it["net"]}.values()
         for part in (1, 0.85, 0.7, 0.6, 0.5):
             w = pcbnew.FromMM(round(full * part, 3))
             if w <= had:
                 break
             s = pcbnew.SHAPE_SEGMENT(t.GetStart(), t.GetEnd(), w)
-            if any(q[1].Collide(s, max(q[2], pcbnew.FromMM(gap)) - 100) for q in by) or any(z.IsOnLayer(l) and z.Outline().Collide(s, 0) for z in walls):
+            if any(q[1].Collide(s, apart(q) - 100) for q in by) or any(z.IsOnLayer(l) and z.Outline().Collide(s, 0) for z in walls):
                 continue
             done.append((it, it["seg"][4]))
             t.SetWidth(w)
@@ -523,8 +625,13 @@ def taper(ex, items):
                     continue
                 n = max(1, int(math.hypot(z.x - a.x, z.y - a.y) / pcbnew.FromMM(0.05)))
                 k = next((k for k in range(1, n) if not p.HitTest(pcbnew.VECTOR2I(a.x + (z.x - a.x) * k // n, a.y + (z.y - a.y) * k // n), reach)), n)
+                m = pcbnew.VECTOR2I(a.x + (z.x - a.x) * k // n, a.y + (z.y - a.y) * k // n)
+                if ex.P:                                # a custom rule may not have it that narrow
+                    part = lambda u, v, wide: ex.P.sizes(ex.P.item(make(b, {"seg": [MM(u.x), MM(u.y), MM(v.x), MM(v.y), wide], "layer": t.GetLayer()}, it["net"]), t.GetLayer()))[1]
+                    w = max(w, part(a, m, w))
+                    if it["seg"][4] <= w + 0.01 or k < n and part(m, z, it["seg"][4]) > it["seg"][4] + 0.001:
+                        continue
                 if k < n:                               # the rest keeps its width
-                    m = pcbnew.VECTOR2I(a.x + (z.x - a.x) * k // n, a.y + (z.y - a.y) * k // n)
                     rest = {**it, "seg": [MM(m.x), MM(m.y), MM(z.x), MM(z.y), it["seg"][4]]}
                     rest["track"] = make(b, rest, it["net"]); b.Add(rest["track"]); items.append(rest)
                     it["seg"][:4] = [MM(a.x), MM(a.y), MM(m.x), MM(m.y)]
@@ -534,6 +641,11 @@ def taper(ex, items):
             else:
                 continue
             break
+
+
+def whole(o, l):
+    """Copper of a pad, track or via, rings on layers where it joins nothing included: the check counts them."""
+    return o.GetEffectiveShape(l, pcbnew.FLASHING_ALWAYS_FLASHED)
 
 
 def make(b, it, netcode):
@@ -596,6 +708,59 @@ def strays(b, items):
     return [it for it in items if uid(it["track"]) not in dead]
 
 
+def loose(b):
+    """Stitching: ground vias with nothing but zones on them, where ground is poured on two layers. Locked ones are left alone."""
+    on = {}
+    for z in b.Zones():
+        if not z.GetIsRuleArea() and "GND" in z.GetNetname().upper():
+            on.setdefault(z.GetNetCode(), set()).update(z.GetLayerSet().CuStack())
+    on, cell, used = {n for n, k in on.items() if len(k) > 1}, pcbnew.FromMM(1), {}
+    spots = [q for t in b.GetTracks() if t.Type() != pcbnew.PCB_VIA_T and t.GetNetCode() in on for q in (t.GetStart(), t.GetEnd())]
+    for q in spots:
+        used.setdefault((q.x // cell, q.y // cell), []).append(q)
+    for p in b.GetPads():
+        if p.GetNetCode() in on:
+            bb = p.GetBoundingBox()
+            for x in range(bb.GetLeft() // cell, bb.GetRight() // cell + 1):
+                for y in range(bb.GetTop() // cell, bb.GetBottom() // cell + 1):
+                    used.setdefault((x, y), []).append(p)
+    def idle(v):
+        at = v.GetPosition()
+        near = [q for i in (-1, 0, 1) for j in (-1, 0, 1) for q in used.get((at.x // cell + i, at.y // cell + j), ())]
+        return not any(q.HitTest(at) if isinstance(q, pcbnew.PAD) else v.HitTest(q) for q in near)
+    return [t for t in b.GetTracks() if t.Type() == pcbnew.PCB_VIA_T and t.GetNetCode() in on and not t.IsLocked() and idle(t)]
+
+
+def put_back(ex, vias, items):
+    """Vias that were taken out go back where no new track or via is in the way. Returns the ones left off."""
+    b, ds, cell, near, off = ex.b, ex.ds, pcbnew.FromMM(2), {}, []
+    cells = lambda bb: ((x, y) for x in range(bb.GetLeft() // cell, bb.GetRight() // cell + 1) for y in range(bb.GetTop() // cell, bb.GetBottom() // cell + 1))
+    for it in items:
+        for c in cells(it["track"].GetBoundingBox()):
+            near.setdefault(c, []).append(it)
+    for v in vias:
+        me, at, bb = ex.P and ex.P.item(v, ex.cu[0]), v.GetPosition(), v.GetBoundingBox()
+        bb.Inflate(pcbnew.FromMM(max(1.5, ex.P.most if ex.P else 0)))
+        def blocks(it):
+            t = it["track"]
+            if "via" in it and math.hypot(t.GetPosition().x - at.x, t.GetPosition().y - at.y) < (t.GetDrillValue() + v.GetDrillValue()) / 2 + ds.m_HoleToHoleMin:
+                return True
+            if it["net"] == v.GetNetCode():
+                return False
+            for l in ex.cu if "via" in it else [t.GetLayer()]:
+                s = whole(t, l)
+                gap = pcbnew.FromMM(ex.P.need(me, t, l)) if ex.P else max(v.GetOwnClearance(l), t.GetOwnClearance(l), ds.m_MinClearance)
+                hole = pcbnew.FromMM(ex.P.gap(me, ex.P.item(t, l), "hole_clearance")) if ex.P else ds.m_HoleClearance
+                if s.Collide(whole(v, l), max(gap, t.GetWidth() if "seg" in it and it["net"] in ex.rf else 0)) or s.Collide(v.GetEffectiveHoleShape(), hole):
+                    return True
+            return False
+        if any(blocks(it) for it in {id(i): i for c in cells(bb) for i in near.get(c, ())}.values()):
+            off.append(v)
+        else:
+            b.Add(v)
+    return off
+
+
 GONE = []       # removed tracks stay referenced; freeing them upsets pcbnew
 
 
@@ -605,7 +770,10 @@ def main():
     ap.add_argument("--minutes", type=float, default=20, help="time limit, it ends sooner when everything is joined")
     ap.add_argument("--time", type=float, help="limit in seconds instead, for tests"); ap.add_argument("--grid", type=float, default=0)
     ap.add_argument("--nets"); ap.add_argument("--layers", default=""); ap.add_argument("--result"); ap.add_argument("--stop", default="")
+    ap.add_argument("--rf", help="nets or net classes to lay first as RF lines, with commas; left out: classes with RF in their name; '': none")
+    ap.add_argument("--ghz", type=float, default=2.4, help="highest frequency on them, for the spacing of the ground vias along them")
     ap.add_argument("--no-stitch", action="store_true", help="no ground vias beside signal vias")
+    ap.add_argument("--give-way", action="store_true", help="take out ground stitching vias first and put back those that still fit")
     ap.add_argument("--strip", action="store_true", help="remove all tracks and vias first, except locked ones")
     args = ap.parse_args()
     exe = core()
@@ -629,10 +797,31 @@ def main():
     checking = threading.Thread(target=lambda: was.append(drc(dst)), daemon=True)
     checking.start()
     nets = json.load(open(args.nets, encoding="utf-8")) if args.nets else None
-    ex = Exporter(b, args, nets)
+    custom = places.load(src.with_suffix(".kicad_dru"), b, list(b.GetEnabledLayers().CuStack()))
+    if custom:
+        say("STAGE Reading the custom rules")
+    lifted, off = loose(b), []
+    spare = len(lifted)
+    if args.give_way:
+        for v in lifted:
+            b.Remove(v)
+        GONE.extend(lifted)
+    else:
+        lifted = []
+    ex = Exporter(b, args, nets, custom)
     say(f"STAGE Routing on {', '.join(b.GetLayerName(l) for l in ex.routed)}, {ex.grid()[0]:g} mm grid")
     t0 = time.time()
-    items, missing, narrow, done = run(exe, ex, tmp, args.time or args.minutes * 60, stop)
+    limit, early, thin = args.time or args.minutes * 60, [], []
+    if ex.rf & set(ex.of):                              # those outside the selection are only kept clear of
+        ex.focus = ex.rf & set(ex.of)
+        say(f"STAGE Laying {len(ex.focus)} RF nets first")
+        early, _m, thin, _d = run(exe, ex, tmp, min(60, limit / 4), stop)
+        ex.focus, ex.shut = None, []
+        say("STAGE Routing the other nets")
+    items, missing, narrow, done = run(exe, ex, tmp, limit, stop)
+    items, narrow = early + items, thin + narrow
+    if lifted:
+        off = put_back(ex, lifted, items)
     if b.Zones():
         say("STAGE Filling zones and joining cut-off pieces")
         def fill():
@@ -674,9 +863,10 @@ def main():
             pcbnew.ZONE_FILLER(b).Fill(b.Zones())
             pcbnew.SaveBoard(str(dst), b)
     under = ex.beneath(items)
+    lines = ex.rf_report(items) if ex.rf else None
     slim = {}                                           # mm of track that stayed under the class width
     for it in items:
-        if it["net"] in narrow and "seg" in it and it["seg"][4] < ex.cls[ex.of[it["net"]]][0] - 0.001:
+        if it["net"] in narrow and "seg" in it and it["seg"][4] < ex.full(it) - 0.001:
             slim[it["net"]] = slim.get(it["net"], 0) + pcbnew.ToMM(it["track"].GetLength())
     name = lambda n: b.FindNet(n).GetNetname()
     for it in items:
@@ -688,7 +878,7 @@ def main():
             near = [(math.hypot(MM(p.GetPosition().x) - x, MM(p.GetPosition().y) - y), f"{fp.GetReference()}-{p.GetNumber()}") for fp in b.GetFootprints() for p in fp.Pads() if p.GetNetCode() == n]
             shut.setdefault(name(n), []).append(min(near)[1])
     res = {"items": items, "shut": shut, "missing": {name(n): k for n, k in missing.items()}, "narrow": {name(n): round(v, 1) for n, v in slim.items()}, "pairs": ex.pairs(), "under": under, "stitched": sum(bool(i.get("stitch")) for i in items), "lone": ex.lone, "spare": [b.GetLayerName(l) for l in ex.cu if l not in ex.routed],
-           "before": before, "after": after, "seconds": round(time.time() - t0, 1), "summary": done}
+           "rules": custom and custom.report(), "rf": lines, "loose": spare, "lifted": len(lifted), "off": [v.m_Uuid.AsString() for v in off], "before": before, "after": after, "seconds": round(time.time() - t0, 1), "summary": done}
     if args.result:
         json.dump(res, open(args.result, "w", encoding="utf-8"))
     say("RESULT " + json.dumps({k: v for k, v in res.items() if k != "items"}))
