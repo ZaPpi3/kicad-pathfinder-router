@@ -2,6 +2,7 @@
 # PolyForm Noncommercial License 1.0.0, see LICENSE.
 """Custom rules on the map: the board is cut into places where they come to the same thing, and each class of net gets its widths and
 clearances for every place. The router only ever sees the numbers."""
+import functools
 import re
 import pcbnew
 try:
@@ -33,10 +34,11 @@ def suffix(name):
 
 
 class Places:
-    def __init__(self, b, rules, cu, wanted, box):
+    def __init__(self, b, rules, cu, wanted, box, thin=None):
         self.b, self.r, self.cu, self.ds, self.memo, self.known, self.seen = b, rules, cu, b.GetDesignSettings(), {}, {}, {}
         d = self.ds
         self.floor = MM(d.m_TrackMinWidth) or 0.15
+        self.cap = []                                   # by signature: no wider than this, where the rules let it
         self.sigs, self.sig_of, names = [], {}, {n.GetNetname() for n in b.GetNetInfo().NetsByNetcode().values()}
         need_name, need_pair = any(q[1] in ("netname", "net") for q in rules.asks), any(q[1] == "indiffpair" for q in rules.asks)
         index = {}
@@ -45,10 +47,11 @@ class Places:
             pair = suffix(net.GetNetname()) if need_pair else None
             t = Thing("Track", tuple(n.GetName().split(",")), net.GetNetname() if need_name else "", pair[1] if pair and pair[0] in names else None)
             size = MM(n.GetTrackWidth()), max(MM(n.GetClearance()), 0), MM(n.GetViaDiameter()), MM(n.GetViaDrill())
-            k = rules.alike(t), size
+            cap = (thin or {}).get(code)
+            k = rules.alike(t), size, cap
             if k not in index:
                 index[k] = len(self.sigs)
-                self.sigs.append((t, size))
+                self.sigs.append((t, (min(size[0], cap or 1e9),) + size[1:])); self.cap.append(cap)
             self.sig_of[code] = index[k]
         self.group = {}                                 # layers that no rule tells apart
         for l in cu:
@@ -57,6 +60,7 @@ class Places:
             self.memo[l] = k
         self.memo.clear()
         self.reps = sorted(set(self.group.values()), key=cu.index)
+        self.slim = {}
         self.cut(box)
         self.merge({self.sig_of[c] for c in wanted})
 
@@ -116,6 +120,8 @@ class Places:
     # -- what the rules come to
     def thing(self, kind, sig, l, inside=(), part=None):
         t = self.sigs[sig][0]
+        if any(isinstance(v, float) for v in dict(inside).values()):
+            inside = {s: v if not isinstance(v, float) else True if self.touch(s, sig, l) >= v else MAYBE for s, v in dict(inside).items()}
         k = kind, sig, l, tuple(sorted(dict(inside).items(), key=str)), part
         if k not in self.seen:
             self.seen[k] = Thing(kind, t.classes, t.net, t.pair, frozenset(self.cu if l == VIAS else (l,)), part, inside), sig, l, k
@@ -147,6 +153,8 @@ class Places:
         base = MM(d.m_TrackMinWidth)
         lim = self.r.limits("track_width", th, None, l, base, w)
         full = inside(lim)
+        if self.cap[sig]:
+            full = max(lim[0], min(full, self.cap[sig]))
         return full, min(full, lim[0] if lim[0] != base else self.floor), edge, self.r.banned(th, {"track"})
 
     def partners(self, spot=None):
@@ -185,6 +193,13 @@ class Places:
                     far = max(far, max(sa[0], sz[0]) / 2 + STEP)
         return far
 
+    def touch(self, spot, sig, l):
+        """Copper this near an area reaches into it even at its smallest, and that counts as inside."""
+        if (spot, sig, l) not in self.slim:
+            v = [self.sizes(self.thing("Via" if l == VIAS else "Track", sig, l, {**{s: r for s in self.r.spots}, spot: w})) for r in (False, True) for w in (False, True)]
+            self.slim[spot, sig, l] = 0 if spot[0] == "enclosed" else round(max(0, min(q[0 if l == VIAS else 1] for q in v) / 2 - 0.004), 4)
+        return self.slim[spot, sig, l]
+
     def cut(self, box):
         """Cut each layer into pieces by the areas: self.pieces[layer] = [(how it lies, outline)]"""
         self.pieces, self.states = {}, {}
@@ -204,12 +219,21 @@ class Places:
                         sure.Deflate(far, ROUND, ERR)
                     else:
                         some.Inflate(far, ROUND, ERR)
+                inner, near = sure, None
+                reach = [r for r in sorted({self.touch(s, k, l) for k in range(len(self.sigs))}) if not far or pcbnew.FromMM(r) < far] if s[0] != "enclosed" else []
+                if reach and reach[0]:                  # so close that all copper touches it
+                    inner = pcbnew.SHAPE_POLY_SET(sure); inner.Inflate(pcbnew.FromMM(reach[0]), ROUND, ERR); sure = inner
+                if len(reach) > 1 and l != VIAS:        # and where all but the thinnest does
+                    sure = pcbnew.SHAPE_POLY_SET(self.area(s, l)); sure.Inflate(pcbnew.FromMM(reach[1]), ROUND, ERR)
+                    near = pcbnew.SHAPE_POLY_SET(sure); near.BooleanSubtract(inner)
+                some.BooleanAdd(sure)
                 more = []
                 for lie, area in pieces:
-                    q = pcbnew.SHAPE_POLY_SET(area); q.BooleanIntersection(sure)
+                    q = pcbnew.SHAPE_POLY_SET(area); q.BooleanIntersection(inner)
                     m = pcbnew.SHAPE_POLY_SET(area); m.BooleanIntersection(some); m.BooleanSubtract(sure)
                     o = pcbnew.SHAPE_POLY_SET(area); o.BooleanSubtract(some)
-                    more += [({**lie, s: v}, p) for v, p in ((True, q), (MAYBE, m), (False, o)) if p.Area() > 1e8]       # 0.0001 mm2
+                    n = pcbnew.SHAPE_POLY_SET(area if near else pcbnew.SHAPE_POLY_SET()); n.BooleanIntersection(near or n)
+                    more += [({**lie, s: v}, p) for v, p in ((True, q), (reach[1] if near else 0, n), (MAYBE, m), (False, o)) if p.Area() > 1e8]       # 0.0001 mm2
                 pieces = more
             self.pieces[l] = pieces
             states = {tuple(sorted(lie.items(), key=str)): lie for lie, _ in pieces}
@@ -268,7 +292,7 @@ class Places:
 
     def holds(self, here, there):
         """Is one straight track that runs through both judged as if all of it were here?"""
-        return all(a is MAYBE or (a is False if s[0] == "enclosed" else a is True) or a is b for s in here for a, b in ((here[s], there[s]),))
+        return all(a is MAYBE or isinstance(a, float) or (a is False if s[0] == "enclosed" else a is True) or a is b for s in here for a, b in ((here[s], there[s]),))
 
     def lines(self):
         nb, out = len(self.base), []
@@ -279,7 +303,7 @@ class Places:
             mask = 1 << len(self.cu) if g == VIAS else sum(1 << i for i, l in enumerate(self.cu) if self.group[l] == g)
             for i, lie in enumerate(self.states[g]):
                 if g != VIAS:
-                    out.append(f"REACH {self.number(g, lie)} {sum(v is MAYBE for v in lie.values())} " + " ".join(str(self.number(g, q)) for q in self.states[g] if self.holds(lie, q)))
+                    out.append(f"REACH {self.number(g, lie)} {sum(2 if v is MAYBE else isinstance(v, float) for v in lie.values())} " + " ".join(str(self.number(g, q)) for q in self.states[g] if self.holds(lie, q)))
                 out.append(f"AT {self.number(g, lie)} " + " ".join(str(nb + e) for e in self.at[g, i]))
             for lie, area in self.pieces[g]:
                 p = pcbnew.SHAPE_POLY_SET(area); p.Fracture()
@@ -333,9 +357,11 @@ class Places:
         t = self.thing("Track", self.sig_of[p.GetNetCode()], self.group[l], self.item(p, l)[0].inside)
         return self.sizes(t)[1] / 2 + self.need(t, q, l)
 
-    @property
+    @functools.cached_property
     def most(self):
-        return max([v for (*_, k), v in ((k, v) for k, v in self.memo.items() if isinstance(k, tuple) and k[-1] == "clearance")] or [0])
+        """No two things ever have to stay further apart than this."""
+        asked = [r.limits[k].get("min", 0) for r in self.r.rules for k in ("clearance", "hole_clearance") if k in r.limits]
+        return max(asked + [s[1][1] for s in self.sigs] + [MM(self.ds.m_MinClearance), MM(self.ds.m_HoleClearance)])
 
 
 def plain(p):

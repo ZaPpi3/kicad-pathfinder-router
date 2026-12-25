@@ -28,11 +28,11 @@ using namespace std;
 
 const double EPS = 1e-6, M = 0.0005, TIGHT = -0.0002;      // margin to fixed copper; for leads an exact fit is a fit, KiCad allows 0.0005
 inline double tune(const char *k, double d) { const char *v = getenv(k); return v ? atof(v) : d; }
-const double GREED = tune("GREED", 1.3), PRES0 = tune("PRES0", 0.5), PGROW = tune("PGROW", 1.8), PMAX = tune("PMAX", 60), FADE = tune("FADE", 1), HADD = tune("HADD", 1), SEED = tune("SEED", 1), SHARE = tune("SHARE", 0.5), KICK = tune("KICK", 25), SPOKE = tune("SPOKE", 1.5), ROOM = tune("ROOM", 0.3), BACK = tune("BACK", 1), VFIGHT = tune("VFIGHT", 3), VTIDY = tune("VTIDY", 5), NECK = tune("NECK", 4), WAIT = tune("WAIT", 10), WPART = tune("WPART", 0.25), QUICK = tune("QUICK", GREED), SHARP = tune("SHARP", 12), SIDE = tune("SIDE", 4), NEAR = tune("NEAR", 1), BLIND = tune("BLIND", 1);
+const double GREED = tune("GREED", 1.3), PRES0 = tune("PRES0", 0.5), PGROW = tune("PGROW", 1.8), PMAX = tune("PMAX", 60), FADE = tune("FADE", 1), HADD = tune("HADD", 1), SEED = tune("SEED", 1), SHARE = tune("SHARE", 0.5), KICK = tune("KICK", 25), SPOKE = tune("SPOKE", 1.5), ROOM = tune("ROOM", 0.3), BACK = tune("BACK", 1), VFIGHT = tune("VFIGHT", 3), VTIDY = tune("VTIDY", 5), NECK = tune("NECK", 4), WAIT = tune("WAIT", 10), WPART = tune("WPART", 0.25), QUICK = tune("QUICK", GREED), SHARP = tune("SHARP", 12), SIDE = tune("SIDE", 4), NEAR = tune("NEAR", 1), BLIND = tune("BLIND", 1), LANE = tune("LANE", 1.5);
 struct P { double x, y; };
 struct Class { double hw, clr, vr, drill; int alt; };       // half width, clearance, via radius, via drill, narrower class or -1
 enum Kind { SEG, VIA, POLY, FILL };
-struct Item { Kind kind; int net, mask; double r, clr; bool pad, opening = false; vector<P> p; P lo, hi; double bare = 0; P part{1e9, 0}; int end = -1; uint8_t back = 0; int gaps = -1; };      // bare: clr without the solder mask; part: middle of the part it is on; end, back: see Lead; gaps: row of `rows`
+struct Item { Kind kind; int net, mask; double r, clr; bool pad, opening = false; vector<P> p; P lo, hi; double bare = 0; P part{1e9, 0}; int end = -1; uint8_t back = 0; int gaps = -1; bool mute = false; };      // bare: clr without the solder mask; part: middle of the part it is on; end, back: see Lead; gaps: row of `rows`; mute: left only by its lead
 
 double G = 0.1, X0 = 0, Y0 = 0, EDGE = 0.3, H2H = 0.25, VIACOST = 25;
 const double LEAN = 1.4;                        // even layers prefer across, odd ones down, so that they cross
@@ -59,10 +59,12 @@ map<int, string> netName;
 map<int, int> netCls;
 set<int> thin;                                  // nets with a pour to help them: may neck down from the start
 struct Soft { int mask; float cost; set<int> own; vector<P> p; }; vector<Soft> soft;      // areas only for their own nets, unless there is no other way
-vector<vector<uint8_t>> guard;                  // which of those a cell is in, 0 for none
+vector<vector<uint16_t>> guard;                 // which of those a cell is in, 0 for none
 set<int> ground;                                // poured on two layers or more: wants a via beside every via of another net
 set<int> shy;                                   // nets that should not change layer: crystals
 set<int> rf;                                    // nor should these, and they branch at pads only
+bool look = false;                              // only say which pins are shut in
+vector<pair<int, P>> necks;                     // pins to be left by a long narrow lead, to let the ones beside them out
 double fence = 0;                               // ground vias at most this far apart along their tracks
 vector<vector<int32_t>> hard;                   // [class * L + layer] 0 free, net = only that net, -1 nobody
 vector<vector<int32_t>> hardV;                  // [class]
@@ -152,10 +154,10 @@ vector<Off> disc(double r, double ox, double oy) {
 }
 const int DX[8] = {1, -1, 0, 0, 1, 1, -1, -1}, DY[8] = {0, 0, 1, -1, 1, -1, 1, -1};
 // Cost of a turn: 45 degrees is cheap, a square corner is not, doubling back never pays.
-struct Turns { float t[8][8]; Turns() { for (int a = 0; a < 8; a++) for (int b = 0; b < 8; b++) {
-    double c = (DX[a] * DX[b] + DY[a] * DY[b]) / hypot(DX[a], DY[a]) / hypot(DX[b], DY[b]); t[a][b] = c > 0.9 ? 0 : c > 0.5 ? 0.2f : c > -0.1 ? 4 : 12; } }
+struct Turns { float t[8][8]; Turns(double slight) { for (int a = 0; a < 8; a++) for (int b = 0; b < 8; b++) {
+    double c = (DX[a] * DX[b] + DY[a] * DY[b]) / hypot(DX[a], DY[a]) / hypot(DX[b], DY[b]); t[a][b] = c > 0.9 ? 0 : c > 0.5 ? (float)slight : c > -0.1 ? 4 : 12; } }
     const float *operator[](int a) const { return t[a]; } };
-const Turns TURN;
+const Turns TURN(0.2), CALM(tune("CALM", 1));    // the second for the last time round: a long gentle curve would come out as a staircase
 // Ways to leave a joint that make a sharp corner with a track already there: one bit for each of those it lies next to.
 struct Beside { uint8_t b[8]; Beside() { for (int a = 0; a < 8; a++) { b[a] = 0; for (int c = 0; c < 8; c++) if (c != a && (DX[a] * DX[c] + DY[a] * DY[c]) / hypot(DX[a], DY[a]) / hypot(DX[c], DY[c]) > 0.5) b[a] |= 1 << c; } }
     uint8_t operator[](int a) const { return b[a]; } };
@@ -226,12 +228,19 @@ void stamp(const Net &n, int sgn) {             // every cell counts once per ne
 struct Node { float g; uint32_t seen, goal; int8_t from; bool done, slim; };
 // Queue in cost steps of a quarter cell. Newest first within a step, so ties run straight for the goal.
 struct Queue {
-    vector<vector<pair<float, int>>> b; size_t lo = 0, hi = 0; double f0 = 0;
-    void clear(double f) { for (size_t i = lo; i <= hi && i < b.size(); i++) b[i].clear(); lo = hi = 0; f0 = f; }
-    void push(float f, int u) { size_t i = (size_t)min(max(0.0, (f - f0) * 4), 4e5); if (i >= b.size()) b.resize(i + i / 2 + 64); b[i].push_back({f, u}); lo = min(lo, i); hi = max(hi, i); }
-    bool pop(pair<float, int> &e) { while (lo <= hi && lo < b.size() && b[lo].empty()) lo++; if (lo > hi || lo >= b.size()) return false; e = b[lo].back(); b[lo].pop_back(); return true; }
+    static constexpr double MOST = 4e5;         // steps; dearer than that is rare and goes in a heap, or the last step would be searched blindly
+    vector<vector<pair<float, int>>> b; vector<pair<float, int>> far; size_t lo = 0, hi = 0; double f0 = 0;
+    void clear(double f) { for (size_t i = lo; i <= hi && i < b.size(); i++) b[i].clear(); far.clear(); lo = hi = 0; f0 = f; }
+    void push(float f, int u) {
+        const double s = max(0.0, (f - f0) * 4); if (s >= MOST) { far.push_back({f, u}); push_heap(far.begin(), far.end(), greater<>()); return; }
+        size_t i = (size_t)s; if (i >= b.size()) b.resize(i + i / 2 + 64); b[i].push_back({f, u}); lo = min(lo, i); hi = max(hi, i); }
+    bool pop(pair<float, int> &e) {
+        while (lo <= hi && lo < b.size() && b[lo].empty()) lo++;
+        if (lo <= hi && lo < b.size()) { e = b[lo].back(); b[lo].pop_back(); return true; }
+        if (far.empty()) return false;
+        pop_heap(far.begin(), far.end(), greater<>()); e = far.back(); far.pop_back(); return true; }
 };
-struct Search {                                 // one per thread
+struct Search { vector<float> toll; vector<uint8_t> lane;     // lane: where it may look, all over if empty                                 // one per thread
     vector<Node> node; uint32_t gver = 0; Queue q;
     vector<pair<uint32_t, int>> label; uint32_t lver = 0;      // which piece of the net a node is in
     vector<uint8_t> ways;                       // as `laid`, for the net in hand; good where the label is
@@ -265,11 +274,13 @@ bool astar(Search &S, double greed, const Net &n, const vector<int> &src, const 
         for (int q : n.vias) if (q != k && hypot(q % W - k % W, q / W - k / W) < apart) return false;     // the net's own holes
         return true;
     };
+    const Turns &turn = block ? CALM : TURN;
+    const uint8_t *lane = S.lane.empty() ? nullptr : S.lane.data();
     float f0 = 1e18f; for (int s : src) f0 = min(f0, h(s));
     q.clear(f0);
     auto mine = kin.find(id);
     auto ways = [&](int v) -> uint8_t { return !S.ways.empty() && S.label[v].first == S.lver && !n.toPour ? S.ways[v] : 0; };
-    float toll[256] = {0}; for (size_t i = 0; i < soft.size(); i++) if (!soft[i].own.count(id)) toll[i + 1] = soft[i].cost;
+    auto &toll = S.toll; toll.assign(soft.size() + 1, 0); for (size_t i = 0; i < soft.size(); i++) if (!soft[i].own.count(id)) toll[i + 1] = soft[i].cost;
     auto fits = [&](int c, int l, int k) { int hd = hard[c * L + l][k];     // block: not too near another net either
         return (!hd || hd == id) && !(block && occ[c * L + l][k] > (mine != kin.end() ? mine->second[c * L + l][k] : 0)); };
     for (int s : src) { int l = s / N, k = s % N; if (!routable[l]) continue; bool full = fits(cl, l, k); if (!full && (alt < 0 || !fits(alt, l, k))) continue;
@@ -292,14 +303,15 @@ bool astar(Search &S, double greed, const Net &n, const vector<int> &src, const 
             if (t.seen != gver || nd < t.g) { t.seen = gver; t.done = false; t.g = nd; t.from = (int8_t)g; t.slim = slim; q.push(nd + h(v), v); }
         };
         if (routable[l]) {
-            const int32_t *hd = hard[cl * L + l].data(); const uint8_t *oc = occ[cl * L + l].data(); const float *hi = hist[l].data(); const uint8_t *gd = guard.empty() ? nullptr : guard[l].data();
+            const int32_t *hd = hard[cl * L + l].data(); const uint8_t *oc = occ[cl * L + l].data(); const float *hi = hist[l].data(); const uint16_t *gd = guard.empty() ? nullptr : guard[l].data();
             const uint8_t *mo = mine != kin.end() ? mine->second[cl * L + l].data() : nullptr;
             const int32_t *hs = alt < 0 ? nullptr : hard[alt * L + l].data(); const uint8_t *os = alt < 0 ? nullptr : occ[alt * L + l].data(), *ms = alt >= 0 && mo ? mine->second[alt * L + l].data() : nullptr;
             for (int g = 0; g < 8; g++) {
                 const int X = x + DX[g], Y = y + DY[g];
                 if (X < 0 || Y < 0 || X >= W || Y >= H) continue;
                 const int kk = Y * W + X, v = l * N + kk;
-                float base = step[l][g] + (from >= 0 && from < 8 ? TURN[from][g] : 0);
+                if (lane && !lane[kk]) continue;
+                float base = step[l][g] + (from >= 0 && from < 8 ? turn[from][g] : 0);
                 const Node &t = node[v];
                 if (t.seen == gver && (t.done || t.g <= gu + base)) continue;      // cannot be bettered
                 if (joint & BESIDE[g]) base += (float)SHARP;
@@ -439,12 +451,14 @@ bool load(const char *file) {
             if (few & 8) rf.insert(id);
             netCls[id] = c; netName[id] = nm; }
         else if (t == "FENCE") s >> fence;
+        else if (t == "LOOK") look = true;
+        else if (t == "NECK") { int id; P p; s >> id >> p.x >> p.y; necks.push_back({id, p}); }
         else if (t == "OUTLINE") { outline.emplace_back(); poly(s, outline.back()); }
         else if (t == "PAD" || t == "SOLID" || t == "OPEN" || t == "FILL") { Item it; it.opening = t == "OPEN"; it.r = 0; it.pad = t == "PAD"; it.kind = t == "FILL" ? FILL : POLY; s >> it.net >> it.mask >> it.clr; poly(s, it.p); if (it.p.size() < 3) continue; if (!it.pad || !(s >> it.bare)) it.bare = it.clr; else if (!(s >> it.part.x >> it.part.y)) it.part = {1e9, 0}; bounds(it); it.gaps = gaps; items.push_back(it); }
         else if (t == "SEG") { Item it; it.pad = false; it.kind = SEG; it.p.resize(2); s >> it.net >> it.mask >> it.clr >> it.p[0].x >> it.p[0].y >> it.p[1].x >> it.p[1].y >> it.r; it.r /= 2; bounds(it); it.gaps = gaps; items.push_back(it); }
         else if (t == "VIA") { Item it; it.pad = false; it.kind = VIA; it.p.resize(1); s >> it.net >> it.mask >> it.clr >> it.p[0].x >> it.p[0].y >> it.r; it.r /= 2; bounds(it); it.gaps = gaps; items.push_back(it); }
         else if (t == "KEEP") { Item it; it.pad = false; it.kind = POLY; it.r = 0; int a, v; s >> it.mask >> a >> v; poly(s, it.p); it.net = a | v << 1; it.clr = -1; if (it.p.size() < 3) continue; bounds(it); items.push_back(it); }
-        else if (t == "SOFT") { int m, k, id; float w; set<int> own; vector<P> p; s >> m >> w >> k; while (k-- > 0) s >> id, own.insert(id); poly(s, p); if (soft.size() < 255) soft.push_back({m, w, own, p}); }
+        else if (t == "SOFT") { int m, k, id; float w; set<int> own; vector<P> p; s >> m >> w >> k; while (k-- > 0) s >> id, own.insert(id); poly(s, p); if (soft.size() < 65000) soft.push_back({m, w, own, p}); }
         else if (t == "POUR") { int id, m; double e; vector<P> p; s >> id >> m >> e; poly(s, p); pourGap[id] = max(pourGap[id], e); auto &v = pour[id]; if (v.empty()) v.assign(N, 0); raster(p, [&](int c) { v[c] |= m; }); }
         else if (t == "EFF") { Eff e; s >> e.hw >> e.vr >> e.drill >> e.edge >> e.no; e.hw /= 2; e.vr /= 2; e.clr = 0; effs.push_back(e); }
         else if (t == "APART") { size_t i; double v; s >> i; while (s >> v) gap.push_back(v); }
@@ -528,7 +542,7 @@ void walls() {
         if (row) near(a, max(0.3, wide), [&](int c, double) { P q = at(c); double s = q.x * u.x + q.y * u.y, t = q.y * u.x - q.x * u.y;
             if (s > u0 && s < u1 && (t < v0 || t > v1)) for (int l = 0; l < L; l++) if (a.mask >> l & 1) bias[l][c] = max(bias[l][c], (float)SIDE); });
     }
-    if (soft.size()) guard.assign(L, vector<uint8_t>(N, 0));
+    if (soft.size()) guard.assign(L, vector<uint16_t>(N, 0));
     for (size_t i = 0; i < soft.size(); i++) raster(soft[i].p, [&](int c) { for (int l = 0; l < L; l++) if (soft[i].mask >> l & 1) guard[l][c] = i + 1; });
     hist = bias;
     vector<uint8_t> in(N, outline.empty());
@@ -567,7 +581,7 @@ void walls() {
 
 // Pins in a tight row may take a track only down the very middle, and the grid need not pass there.
 // Such a pin gets a short track of its own, off the grid, to the first point where the grid can take over.
-struct Lead { int net, layer, end; double hw; P a, b, c; int pin; };
+struct Lead { int net, layer, end; double hw; P a, b, c; int pin; bool beside; };
 vector<Lead> leads;
 struct Axis { P mid, u; double half, wide; };
 Axis axis(const Item &a) {
@@ -579,14 +593,15 @@ Axis axis(const Item &a) {
 bool addLeads(Search &S, const vector<Net> &nets) {
     set<pair<int, int>> stuck;                  // net, node
     for (auto &n : nets) for (size_t i = 0; i < n.comps.size(); i++) if (shutIn(S, n, n.c, i) && (cls[n.c].alt < 0 || shutIn(S, n, cls[n.c].alt, i))) for (int k : n.comps[i]) stuck.insert({n.id, k});
-    if (stuck.empty()) return false;
+    if (stuck.empty() && necks.empty()) return false;
     const size_t had = items.size(); bool below = false;
     for (size_t i = 0; i < had; i++) {
         const Item pin = items[i]; if (!pin.pad || __builtin_popcount(pin.mask) != 1 || !netCls.count(pin.net)) continue;
         const int l = __builtin_ctz(pin.mask); if (!routable[l]) continue;
         const Axis x = axis(pin); int cx = lround((x.mid.x - X0) / G), cy = lround((x.mid.y - Y0) / G); bool in = false;
         for (int j = -1; j < 2; j++) for (int k = -1; k < 2; k++) in |= stuck.count({pin.net, l * N + (cy + j) * W + cx + k}) > 0;
-        if (!in) continue;
+        bool slim = false; for (auto &k : necks) slim |= k.first == pin.net && dist(pin, k.second) < EPS;
+        if (!in && !slim) continue;
         const double far = x.half + 2.5; vector<const Item *> by;
         for (auto &o : items) if (o.net != pin.net || o.clr < 0) if (o.kind != FILL && o.mask >> l & 1 && !(o.clr < 0 && !(o.net & 1)))
             if (o.lo.x < x.mid.x + far + 1 && o.hi.x > x.mid.x - far - 1 && o.lo.y < x.mid.y + far + 1 && o.hi.y > x.mid.y - far - 1) by.push_back(&o);
@@ -612,24 +627,27 @@ bool addLeads(Search &S, const vector<Net> &nets) {
                     if (place.size()) { int c = max(0, min(H - 1, (int)lround((q.y - Y0) / G))) * W + max(0, min(W - 1, (int)lround((q.x - X0) / G))); e = effAt(cl, l, c); if (sure && sure->count(place[l][c])) e = mine; else if (effs[e].no || effs[effAt(least, l, c)].hw > C.hw + EPS) return false; }
                     for (auto *o : by) if (dist(*o, q) < C.hw + (o->clr < 0 ? 0 : max(need(*o, mine, room[o]), need(*o, e, room[o])) + TIGHT)) return false; }
                 return true; };
-            for (int inward = 0; inward < 2 && best == 1e9; inward++) for (int way = 0; way < (x.half * 2 > 1.2 * x.wide ? 2 : 4); way++) {
+            for (double least : {1.2, 0.0}) if (least == 0 ? best == 1e9 && in : slim) for (int inward = 0; inward < 2 && best == 1e9; inward++) for (int way = 0; way < (x.half * 2 > 1.2 * x.wide ? 2 : 4); way++) {
                 const P u = way == 0 ? x.u : way == 1 ? P{-x.u.x, -x.u.y} : way == 2 ? P{-x.u.y, x.u.x} : P{x.u.y, -x.u.x};
                 if ((pin.part.x < 1e8 && (pin.part.x - x.mid.x) * u.x + (pin.part.y - x.mid.y) * u.y > x.half) != (inward > 0)) continue;       // under its own part only for want of another way
-                const double half = way < 2 ? x.half : x.wide / 2;
+                const double half = way < 2 ? x.half : x.wide / 2, last = max(half, C.hw) - 0.01;
+                double from = 0; auto on_ = [&](double s) { P q{x.mid.x + u.x * s, x.mid.y + u.y * s}; return clear(q, q); };
+                while (from <= last && !on_(from)) from += 0.01;        // a wide track need not end in the middle of a small pad: covering the middle will do
+                if (from > last) continue;
                 vector<pair<double, int>> on; int R = (int)ceil(far / G) + 1;      // grid points along the line ahead
                 for (int j = max(0, cy - R); j <= min(H - 1, cy + R); j++) for (int k = max(0, cx - R); k <= min(W - 1, cx + R); k++) { P q = at(j * W + k); double s = (q.x - x.mid.x) * u.x + (q.y - x.mid.y) * u.y, t = fabs((q.y - x.mid.y) * u.x - (q.x - x.mid.x) * u.y);
-                    if (t < G * 0.75 && s - t >= half && s < far) on.push_back({s + t, j * W + k}); }
-                sort(on.begin(), on.end()); double ok = 0;
+                    if (t < G * 0.75 && s - t >= half + least && s < far) on.push_back({s + t, j * W + k}); }
+                sort(on.begin(), on.end()); double ok = from; const P a{x.mid.x + u.x * from, x.mid.y + u.y * from};
                 for (auto [s, k] : on) { if (s >= best) break;
                     if (hard[cl * L + l][k] && hard[cl * L + l][k] != pin.net) continue;
-                    P q = at(k); double al = (q.x - x.mid.x) * u.x + (q.y - x.mid.y) * u.y, t = fabs((q.y - x.mid.y) * u.x - (q.x - x.mid.x) * u.y); P e{x.mid.x + u.x * (al - t), x.mid.y + u.y * (al - t)};
+                    P q = at(k); double al = (q.x - x.mid.x) * u.x + (q.y - x.mid.y) * u.y, t = fabs((q.y - x.mid.y) * u.x - (q.x - x.mid.x) * u.y); P e{x.mid.x + u.x * (al - t), x.mid.y + u.y * (al - t)}; if (al - t < from) continue;
                     if (al - t > ok) { if (!clear({x.mid.x + u.x * ok, x.mid.y + u.y * ok}, e)) break; ok = al - t; }
-                    if (t > EPS && sure && place[l][k] != place[l][max(0, min(H - 1, cy)) * W + max(0, min(W - 1, cx))]) e = x.mid;      // a jog out there would be judged by itself: one straight piece
+                    if (t > EPS && sure && place[l][k] != place[l][max(0, min(H - 1, cy)) * W + max(0, min(W - 1, cx))]) e = a;      // a jog out there would be judged by itself: one straight piece
                     if (t > EPS && !clear(e, q)) continue;
-                    if (t > EPS && e.x == x.mid.x && e.y == x.mid.y) e = q;
+                    if (t > EPS && e.x == a.x && e.y == a.y) e = q;
                     n.comps = {{l * N + k}}; if (shutIn(S, n, cl, 0)) continue;
                     uint8_t back = 0; for (int g = 0; g < 8; g++) if (-(u.x * DX[g] + u.y * DY[g]) / hypot(DX[g], DY[g]) > 0.92) back |= 1 << g;
-                    best = s; own_ = mine; got = {pin.net, l, l * N + k, C.hw, x.mid, e, q, back}; break;
+                    best = s; own_ = mine; items[i].mute = least > 0; got = {pin.net, l, l * N + k, C.hw, a, e, q, back, from > half - 0.02}; break;
                 }
             }
         }
@@ -677,6 +695,7 @@ vector<Net> collect() {
             auto add = [&](int c) { for (int l = 0; l < L; l++) if (it.mask >> l & 1 && routable[l]) pc.nodes.push_back(l * N + c); };
             if (it.kind == FILL) { pc.fill = true; raster(it.p, add); continue; }
             if (it.kind == SEG && it.clr >= 0 && it.end != -1) { if (it.end >= 0) { pc.nodes.push_back(it.end); int l = it.end / N; if (laid[l].empty()) laid[l].assign(N, 0); laid[l][it.end % N] |= it.back; } continue; }
+            if (it.mute) continue;
             size_t was = pc.nodes.size(); double best = 1e9; int bc = -1; uint8_t ways = 0;
             if (it.kind == SEG) { double x = it.p[1].x - it.p[0].x, y = it.p[1].y - it.p[0].y, m = hypot(x, y); for (int g = 0; g < 8; g++) if (m > 0 && fabs(x * DX[g] + y * DY[g]) / m / hypot(DX[g], DY[g]) > 0.95) ways |= 1 << g; }
             near(it, G, [&](int c, double d) {
@@ -858,6 +877,10 @@ int main(int argc, char **argv) {
         for (auto &n : nets) n.missing = n.lost;
         for (size_t i = 0; i < nets.size(); i++) if (!sealed[i].empty()) shutPins[nets[i].id] = sealed[i];
     }
+    auto tell = [&](ofstream &o) { for (auto &it : items) if (it.pad && shutPins.count(it.net)) {
+        P m = axis(it).mid; int c = (int)lround((m.y - Y0) / G) * W + (int)lround((m.x - X0) / G);
+        for (int l = 0; l < L; l++) if (it.mask >> l & 1 && shutPins[it.net].count(l * N + c)) { o << "SHUT " << it.net << " " << m.x << " " << m.y << "\n"; break; } } };
+    if (look) { ofstream o(argv[2]); o << fixed << setprecision(6); for (auto &n : nets) if (!n.missing) shutPins.erase(n.id); tell(o); return 0; }
     int round = 0;
     auto negotiate = [&](double pres, vector<char> redo) {
     long long bestScore = -1; int since = 0, patience = (int)KICK; vector<Net> best = nets;      // since: round of the last improvement
@@ -920,12 +943,16 @@ int main(int argc, char **argv) {
     for (int w : lifted) { if (el() - t2 > 5 + min(limit, 120.0) * 0.1) { nets[w].missing = max<int>(1, nets[w].comps.size() - 1); continue; } route(search[0], nets[w], 0, true, true); stamp(nets[w], 1); }
     printf("TIDY\n"); fflush(stdout);
     // With the fight over, take each net up once more and lay it as short as it goes among the others.
+    // The first round keeps close to where they are: quick, so that all get a turn even where a wider look takes long.
     double t1 = el();
-    for (int k = 0; k < 3; k++) for (auto &n : nets) {
+    auto &lane = search[0].lane; const int side = (int)ceil(LANE / G);
+    for (int k = 0; k < 4; k++) for (auto &n : nets) {
         if (el() - t1 > 3 + min(limit, 120.0) * 0.1 || asked()) break;
         if (!n.moved) continue;
+        if (!k) { lane.assign(N, 0); for (auto &p : n.paths) for (size_t i = 0; i < p.size(); i += i + side / 2 < p.size() ? side / 2 : 1) {
+            int c = p[i] % N, x = c % W, y = c / W; for (int v = max(0, y - side); v <= min(H - 1, y + side); v++) fill(&lane[v * W + max(0, x - side)], &lane[v * W + min(W - 1, x + side)] + 1, 1); } }
         stamp(n, -1); Net old = n; route(search[0], n, 0, true, true); if (n.missing > old.missing) n = old;
-        stamp(n, 1);
+        stamp(n, 1); lane.clear();
     }
     for (auto &n : nets) n.moved = false;
     };
@@ -941,7 +968,8 @@ int main(int argc, char **argv) {
         printf("FINISH %d\n", count()); fflush(stdout);
         const int hands = max(1, min(threads, (int)(3e7 / N / L)));
         for (auto &n : nets) if (n.missing > n.lost && cls[n.c].alt >= 0) n.neck = true;       // better narrow in places than open
-        const double last = until; until = extras ? min(last, el() + max(12.0, el() * 0.15)) : last;      // cut pours: only while it gets anywhere
+        const double last = until; auto wait = [&] { return min(last, el() + (extras ? max(12.0, el() * 0.15) : max(60.0, el() * 0.25))); };      // only while it gets anywhere
+        until = wait();
         for (unsigned go = 0; left && el() < until && !asked(); go++) {
             vector<Maps> maps(hands); vector<vector<Net>> board(hands); vector<int> got(hands, left); atomic<int> winner{-1};
             auto work = [&](int t) {
@@ -980,7 +1008,7 @@ int main(int argc, char **argv) {
             if (winner < 0) break;
             left = got[winner]; nets = move(board[winner]); shared = move(maps[winner]);
             printf("LEFT %d %.1f\n", count(), el()); fflush(stdout);
-            if (extras) until = min(last, el() + max(12.0, el() * 0.15));
+            until = wait();
         }
         settle();
     };
@@ -1003,10 +1031,12 @@ int main(int argc, char **argv) {
     }
     for (auto &n : nets) if (n.comps.size() && inPour.count(n.id) && !n.toPour) n.missing = 0;
     // Nothing leaves here too close to another net: better a gap in the list than a fault on the board.
+    auto drop = [&](Net &n) { int k = 0; for (size_t j = n.paths.size(); j-- > 0;) if (n.bad[j]) n.paths.erase(n.paths.begin() + j), k++; n.missing += k; n.bad.clear(); return k; };
     for (auto &n : nets) if (conflicts(n, false, 1)) {
-        stamp(n, -1); int k = 0;
-        for (size_t j = n.paths.size(); j-- > 0;) if (n.bad[j]) n.paths.erase(n.paths.begin() + j), k++;
-        n.missing += k; n.bad.clear(); stamp(n, 1); printf("DROPPED %d %d\n", n.id, k); }
+        stamp(n, -1); int k = drop(n); Net less = n;
+        route(search[0], n, 0, false, true); stamp(n, 1);           // it may go round
+        if (n.missing > less.missing || conflicts(n, false, 1)) { stamp(n, -1); n = less; stamp(n, 1); }
+        printf("DROPPED %d %d %d\n", n.id, k, k - (less.missing - n.missing)); }
     vector<char> narrowed(nets.size(), 0);
     for (size_t i = 0; i < nets.size(); i++) for (auto &p : nets[i].paths) for (size_t f = 0; f < p.slim.size();) {       // no short wide beads between two necks
         size_t e = f; while (e < p.slim.size() && p.slim[e] == p.slim[f]) e++;
@@ -1014,16 +1044,20 @@ int main(int argc, char **argv) {
         f = e; }
     ofstream o(argv[2]); o << fixed << setprecision(6);
     double len = 0; int vias = 0, miss = 0;
+    map<int, set<int>> drills; map<int, map<pair<int, int>, double>> lines;      // by net: a poured one comes in several parts
     for (size_t i = 0; i < nets.size(); i++) {
-        const Net &n = nets[i]; set<int> drilled;     // branches can meet at one via on different layers
+        const Net &n = nets[i]; auto &drilled = drills[n.id]; auto &drawn = lines[n.id];     // branches can meet at one via on different layers, or share a stretch
         for (auto &p : n.paths) for (size_t i = 0; i + 1 < p.size();) {
             P a = at(p[i] % N); int l = p[i] / N;
             if (p[i + 1] / N != l) { if (!drilled.insert(p[i] % N).second) { i++; continue; } const Eff &C = effs[effAt(n.c, L, p[i] % N)]; o << "VIA " << n.id << " " << a.x << " " << a.y << " " << C.vr * 2 << " " << C.drill << "\n"; vias++; i++; continue; }
             auto hw = [&](size_t k) { return min(effs[effAt(clsAt(n, p, k), l, p[k] % N)].hw, effs[effAt(clsAt(n, p, k + 1), l, p[k + 1] % N)].hw); };
             // Which rules a step comes under: at a border the side that is sure, the points on the doubtful side obey both.
             auto rule = [&](size_t k) { int a = p[k] % N, b = p[k + 1] % N, e = effAt(n.c, l, a), f = effAt(n.c, l, b); if (e == f) return e; int x = doubt[place[l][a]], y = doubt[place[l][b]]; return x < y ? e : y < x ? f : -1 - (int)k; };
-            int d = p[i + 1] - p[i]; size_t j = i + 1; while (j + 1 < p.size() && p[j + 1] - p[j] == d && hw(j) == hw(i) && rule(j) == rule(i)) j++;      // a rule can judge a whole piece by where one end of it is
-            P b = at(p[j] % N); o << "SEG " << n.id << " " << l << " " << a.x << " " << a.y << " " << b.x << " " << b.y << " " << hw(i) * 2 << "\n"; len += hypot(a.x - b.x, a.y - b.y); i = j;
+            auto there = [&](size_t k) { auto q = drawn.find(minmax(p[k], p[k + 1])); return q != drawn.end() && q->second > hw(k) - EPS; };
+            if (there(i)) { i++; continue; }
+            int d = p[i + 1] - p[i]; size_t j = i + 1; while (j + 1 < p.size() && p[j + 1] - p[j] == d && hw(j) == hw(i) && rule(j) == rule(i) && !there(j)) j++;      // a rule can judge a whole piece by where one end of it is
+            P b = at(p[j] % N); o << "SEG " << n.id << " " << l << " " << a.x << " " << a.y << " " << b.x << " " << b.y << " " << hw(i) * 2 << "\n"; len += hypot(a.x - b.x, a.y - b.y);
+            for (; i < j; i++) { double &w = drawn[minmax(p[i], p[i + 1])]; w = max(w, hw(i)); }
         }
         if (n.missing) { miss += n.missing; o << "MISSING " << n.id << " " << n.missing << "\n"; }
         if (narrowed[i]) o << "NARROW " << n.id << "\n";
@@ -1033,13 +1067,12 @@ int main(int argc, char **argv) {
         for (size_t j = 0; j < items.size() && !used; j++) { auto &o = items[j]; used = (int)j != d.pin && o.net == d.net && o.clr >= 0 && !o.opening && o.kind != FILL && o.mask >> d.layer & 1 && o.end != d.end
             && !(o.end == -2 && hypot(o.p[0].x - d.a.x, o.p[0].y - d.a.y) < EPS) && dist(o, d.c) < 0.001; }
         if (!used) continue;
-        o << "SEG " << d.net << " " << d.layer << " " << d.a.x << " " << d.a.y << " " << d.b.x << " " << d.b.y << " " << d.hw * 2 << "\n";
+        if (d.beside) o << "LAND " << d.net << " " << d.a.x << " " << d.a.y << "\n";
+        if (hypot(d.b.x - d.a.x, d.b.y - d.a.y) > EPS) o << "SEG " << d.net << " " << d.layer << " " << d.a.x << " " << d.a.y << " " << d.b.x << " " << d.b.y << " " << d.hw * 2 << "\n";
         if (hypot(d.b.x - d.c.x, d.b.y - d.c.y) > EPS) o << "SEG " << d.net << " " << d.layer << " " << d.b.x << " " << d.b.y << " " << d.c.x << " " << d.c.y << " " << d.hw * 2 << "\n";
         len += hypot(d.a.x - d.b.x, d.a.y - d.b.y) + hypot(d.b.x - d.c.x, d.b.y - d.c.y);
     }
-    for (auto &it : items) if (it.pad && shutPins.count(it.net)) {
-        P m = axis(it).mid; int c = (int)lround((m.y - Y0) / G) * W + (int)lround((m.x - X0) / G);
-        for (int l = 0; l < L; l++) if (it.mask >> l & 1 && shutPins[it.net].count(l * N + c)) { o << "SHUT " << it.net << " " << m.x << " " << m.y << "\n"; break; } }
+    tell(o);
     if (!joinMode) { int lone, bare; auto s = stitch(nets, lone, bare); for (auto &q : s) { P a = at(q.second); const Eff &C = effs[effAt(netCls[q.first], L, q.second)]; o << "STITCH " << q.first << " " << a.x << " " << a.y << " " << C.vr * 2 << " " << C.drill << "\n"; }
         if (lone) o << "LONE " << lone << "\n";
         if (bare) o << "BARE " << bare << "\n"; }

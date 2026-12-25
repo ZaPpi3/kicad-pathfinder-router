@@ -1,5 +1,5 @@
 """RF nets: one layer, full width, no tees, nothing underneath, ground vias alongside. Run with KiCad's Python: rf.py OUTDIR [ENGINE]"""
-import json, math, subprocess, sys
+import json, math, shutil, subprocess, sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import wx
@@ -59,9 +59,23 @@ def make(name, length, wires, shut=False, laid=False):
     return name
 
 
+def ruled(name, least, source="short"):
+    """The same board with ground 0.2 mm below the line, and a rule for how narrow the line may get"""
+    f = out / f"{name}.kicad_pcb"
+    s = (out / f"{source}.kicad_pcb").read_text(encoding="utf-8")
+    assert s.count("(setup") == 1
+    s = s.replace("(setup", '(setup (stackup (layer "F.Cu" (type "copper") (thickness 0.035)) (layer "dielectric 1" (type "core") (thickness 0.2) (material "FR4") (epsilon_r 4.5) (loss_tangent 0.02)) (layer "B.Cu" (type "copper") (thickness 0.035)))')
+    f.write_text(s, encoding="utf-8")
+    shutil.copy(out / f"{source}.kicad_pro", f.with_suffix(".kicad_pro"))
+    f.with_suffix(".kicad_dru").write_text(f"(version 1)\n(rule line (constraint track_width (min {least}mm) (opt 1mm)) (condition \"A.NetClass == 'RF_50'\"))\n" if least else "(version 1)\n")
+    return name
+
+
 def check(name):
     dst = out / f"{name}_done.kicad_pcb"
     more = ["--ghz", "1.3"] if "plugins" in engine and engine.startswith(str(root)) else []
+    if name in SLIM:
+        more.append("--rf-50")
     if (out / f"{name}.nets.json").exists():
         more += ["--nets", str(out / f"{name}.nets.json")]
     p = subprocess.run([sys.executable, engine, str(out / f"{name}.kicad_pcb"), str(dst), "--time", "30", "--result", str(out / f"{name}.json"), *more], capture_output=True, text=True)
@@ -89,12 +103,18 @@ def look(dst, spacing):
 
 
 names = [make("short", 20, 5), make("across", 34, 7), make("forced", 34, 4, True), make("laid", 26, 5, laid=True)]
+SLIM = {ruled("fifty", 0): 0.35, ruled("fifty_ruled", 0.1): 0.35, ruled("not_so_thin", 0.6): 0.6}      # 50 ohm, unless a rule wants more
+names += SLIM
 good = []
 with ThreadPoolExecutor(4) as pool:
     for name, dst, r in pool.map(check, names):
         if isinstance(r, list):
             good.append(False); print("FAIL", name, r); continue
         vias, thin, tees, under, gap, close = look(dst, 11)
+        if name in SLIM:
+            widths = sorted({round(MM(t.GetWidth()), 2) for t in held[-1].GetTracks() if t.GetNetname() == "ANT" and t.Type() != pcbnew.PCB_VIA_T})
+            ok = all(abs(w - SLIM[name]) < 0.03 for w in widths) and not vias and r["after"]["unconnected"] == 0 and not r["after"]["errors"]
+            good.append(ok); print("PASS" if ok else "FAIL", name, widths, r["after"], r["seconds"], flush=True); continue
         said = r.get("rf") or {}
         clean = r["after"]["unconnected"] == 0 and not {k for k, v in r["after"]["errors"].items() if v > r["before"]["errors"].get(k, 0)} - {"starved_thermal"}
         if name == "laid":                              # no ground asked for, so none alongside either

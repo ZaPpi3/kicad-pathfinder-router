@@ -6,6 +6,7 @@ Later rules override earlier ones, and min, opt and max each on their own, as in
 MAYBE (it depends on exactly where the copper ends, near the edge of an area) or UNKNOWN (something not understood here).
 For the last two the stricter outcome counts.
 """
+import itertools
 import re
 
 MAYBE, UNKNOWN = "maybe", "unknown"
@@ -165,17 +166,19 @@ def walk(node):
 
 class Thing:
     """What a condition can ask about: a track, via, pad or zone. `inside` holds how it lies to the areas the rules name."""
-    __slots__ = ("kind", "classes", "net", "pair", "layers", "part", "inside", "key")
+    __slots__ = ("kind", "classes", "net", "pair", "layers", "part", "inside", "key", "no")
+    count = itertools.count()
 
     def __init__(self, kind, classes=(), net="", pair=None, layers=frozenset(), part=None, inside=()):
         self.kind, self.classes, self.net, self.pair, self.layers, self.part, self.inside = kind, classes, net, pair, layers, part, dict(inside)
+        self.no = next(Thing.count)
         self.key = (kind, classes, net, pair, layers, part, tuple(sorted(self.inside.items(), key=str)))
 
 
 class Rules:
     def __init__(self, text, layers):
         """layers: {layer id: (its names)}, copper from front to back."""
-        self.layers, self.rules, self.odd, self.skipped = layers, [], set(), []
+        self.layers, self.rules, self.odd, self.skipped, self.known, self.about = layers, [], set(), [], {}, {}
         ids = list(layers)
         for node in sexpr(text):
             if not isinstance(node, list) or len(node) < 2 or node[0] != "rule":
@@ -250,8 +253,25 @@ class Rules:
         self.odd.add(n[3])
         return UNKNOWN
 
+    def side(self, n):
+        """Which of the two things a condition asks about: "", "A", "B" or both."""
+        if id(n) not in self.about:
+            own = n[1] if n[0] in ("get", "call") else ""
+            self.about[id(n)] = "".join(sorted(set(own).union(*(self.side(m) for m in n[1:] if isinstance(m, tuple) and m and n[0] not in ("get", "call")))))
+        return self.about[id(n)]
+
     def ask(self, n, a, b):
         """True, False, MAYBE or UNKNOWN"""
+        s = self.side(n)
+        if len(s) != 1:
+            return self.work_out(n, a, b)
+        t = a if s == "A" else b                        # asked again and again with other partners
+        k = id(n), t and t.no
+        if k not in self.known:
+            self.known[k] = self.work_out(n, a, b)
+        return self.known[k]
+
+    def work_out(self, n, a, b):
         op = n[0]
         if op in ("and", "or"):
             v = self.ask(n[1], a, b)

@@ -28,7 +28,7 @@ class Window(wx.Dialog):
         self.cu = [l for l in board.GetEnabledLayers().CuStack()]
         chosen = sum(p.IsSelected() for fp in board.GetFootprints() for p in fp.Pads()) + sum(fp.IsSelected() for fp in board.GetFootprints())
 
-        self.limit = wx.SpinCtrl(self, min=1, max=600, initial=20)
+        self.limit = wx.SpinCtrl(self, min=1, max=600, initial=30)
         self.only = wx.CheckBox(self, label="Only the nets of the selected parts and pads")
         self.only.Enable(bool(chosen)); self.only.SetValue(False)
         self.clear = wx.CheckBox(self, label="Remove existing tracks and vias first (locked ones stay)")
@@ -38,9 +38,13 @@ class Window(wx.Dialog):
         self.yield_.SetToolTip("Ground vias with no track on them are taken out first. After routing, each goes back unless a new track is in its place. Locked ones stay.")
         rf = sorted({k for n in board.GetNetInfo().NetsByNetcode().values() for k in (n.GetNetClassSlow() if hasattr(n, "GetNetClassSlow") else n.GetNetClass()).GetName().split(",") if engine.is_rf(k)})
         self.rf = wx.TextCtrl(self, value=", ".join(rf))
-        self.rf.SetToolTip("Net classes or nets, with commas between. They are laid first: one layer, full width, no branches between pads, others kept out from underneath, ground vias alongside.")
+        self.rf.SetToolTip("Net classes or nets, with commas between. Best laid by hand before routing. Those that are left are laid first: one layer, full width, no branches between pads, others kept out from underneath, ground vias alongside.")
         self.ghz = wx.SpinCtrlDouble(self, min=0.1, max=30, initial=2.4, inc=0.1); self.ghz.SetDigits(1)
         self.ghz.SetToolTip("The highest frequency on them. Ground vias go along them at most a tenth of a wavelength apart.")
+        wide = engine.fifty(board, board.GetFileName())
+        self.thin = wx.CheckBox(self, label="RF tracks no wider than 50 ohm needs" + (f" ({wide:g} mm on this board)" if wide else " (the board file does not give its layers)"))
+        self.thin.SetToolTip("Worked out for the top layer over the nearest ground plane. Never narrower than the board's rules allow. Leave it off if ground is cleared from under them.")
+        self.thin.Enable(bool(wide))
         self.layers = wx.CheckListBox(self, choices=[board.GetLayerName(l) for l in self.cu], size=(-1, min(6, len(self.cu)) * 24 + 8))
         for i, on in enumerate(self.usual()):
             self.layers.Check(i, on)
@@ -53,7 +57,7 @@ class Window(wx.Dialog):
         self.close = wx.Button(self, wx.ID_CANCEL, "Close")
 
         row = wx.BoxSizer(wx.HORIZONTAL)
-        row.Add(wx.StaticText(self, label="Time limit in minutes (stops sooner when everything is joined)"), 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 8)
+        row.Add(wx.StaticText(self, label="Time limit in minutes (stops sooner when done or stuck)"), 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 8)
         row.Add(self.limit)
         radio = wx.BoxSizer(wx.HORIZONTAL)
         radio.Add(wx.StaticText(self, label="RF nets or classes"), 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 8); radio.Add(self.rf, 1, wx.RIGHT, 8)
@@ -61,7 +65,7 @@ class Window(wx.Dialog):
         buttons = wx.BoxSizer(wx.HORIZONTAL)
         buttons.AddStretchSpacer(); buttons.Add(self.go, 0, wx.RIGHT, 8); buttons.Add(self.close)
         s = wx.BoxSizer(wx.VERTICAL)
-        for w in (row, self.only, self.clear, self.yield_, self.stitch, radio, wx.StaticText(self, label="Layers to route on"), self.layers, self.stage, self.bar, self.clock, buttons):
+        for w in (row, self.only, self.clear, self.yield_, self.stitch, radio, self.thin, wx.StaticText(self, label="Layers to route on"), self.layers, self.stage, self.bar, self.clock, buttons):
             s.Add(w, 1 if w is self.stage else 0, wx.EXPAND | wx.ALL, 8)
         self.SetSizerAndFit(s)
         self.SetSize((460, max(420, self.GetSize().y)))
@@ -106,8 +110,10 @@ class Window(wx.Dialog):
             cmd.append("--no-stitch")
         if self.yield_.GetValue():
             cmd.append("--give-way")
+        if self.thin.GetValue():
+            cmd.append("--rf-50")
         cmd += ["--rf", self.rf.GetValue().strip(), "--ghz", f"{self.ghz.GetValue():.1f}"]
-        for w in (self.go, self.limit, self.only, self.clear, self.yield_, self.stitch, self.rf, self.ghz, self.layers):
+        for w in (self.go, self.limit, self.only, self.clear, self.yield_, self.stitch, self.rf, self.ghz, self.thin, self.layers):
             w.Disable()
         self.close.SetLabel("Stop")
         self.began, self.last = time.time(), ""
@@ -206,8 +212,13 @@ def report(res):
         lines.append("Design rule check: no new errors." if not new else "New design rule errors: " + ", ".join(f"{v} {k.replace('_', ' ')}" for k, v in new.items()) + ".")
     else:
         lines.append("kicad-cli was not found, so run the design rule check yourself.")
+    lay = sorted(set(res["missing"]) & set((res.get("rf") or {}).get("nets", ())))
+    if lay:
+        lines.append("RF nets to lay by hand: " + ", ".join(lay) + ".")
     if res["missing"]:
-        lines.append("No way through for: " + ", ".join(sorted(res["missing"])[:12]) + (" and more." if len(res["missing"]) > 12 else "."))
+        other = sorted(set(res["missing"]) - set(lay))
+        if other:
+            lines.append("No way through for: " + ", ".join(other[:12]) + (" and more." if len(other) > 12 else "."))
         pins = sorted({p for v in res["shut"].values() for p in v})
         if pins:
             lines.append("No track of the net class width and clearance fits out of these pins: " + ", ".join(pins[:20]) + (" and more." if len(pins) > 20 else ".") + " A narrower track or a smaller clearance for their nets would let them out.")
@@ -226,6 +237,8 @@ def report(res):
         lines.append((f"RF nets laid first: {len(r['nets'])}. " if r["nets"] else "RF nets: ") + ("These " + "; these ".join(faults) + "." if faults else "None changes layer or has another net crossing underneath.")
                      + (f" At {r['bare']} places there was no room for a ground via within {r['fence']:g} mm." if r["bare"] else "")
                      + (f" Ground copper is best kept a track width away, their clearance is less than that: {some(r['close'])}." if r["close"] else ""))
+        if r.get("width"):
+            lines.append(f"RF tracks were kept to {r['width']:g} mm, 50 ohm over the nearest ground plane, where the rules allow it. That is an estimate, so have it checked.")
     for ref, nets in res["under"].items():
         lines.append(f"Under the crystal {ref}, for want of another way: " + ", ".join(nets[:12]) + ".")
     if res["stitched"]:

@@ -91,8 +91,23 @@ def halfway():
     return least > CLEAR - 0.0005
 
 
+def dear():
+    """A way that costs a lot, whichever is taken: it must still be the shortest."""
+    lines = ["BOARD -0.1 -0.1 403 403 0.1 2 0.3 0.25 25 0", "LAYER 0 1", "LAYER 1 1", f"CLASS {WIDTH} {CLEAR} {VIA} {DRILL} -1", "NET 1 0 0 A", "OUTLINE 4 0 0 40 0 40 40 0 40",
+             "SOFT 3 2000 0 4 5 0 35 0 35 40 5 40"] + [f"PAD 1 1 {CLEAR} 4 {x - .3} 19.7 {x + .3} 19.7 {x + .3} 20.3 {x - .3} 20.3" for x in (3, 37)]
+    with tempfile.TemporaryDirectory() as t:
+        a, b = Path(t) / "in", Path(t) / "out"
+        a.write_text("\n".join(lines) + "\n")
+        subprocess.run([str(exe), str(a), str(b), "5"], check=True, stdout=subprocess.DEVNULL)
+        out = [l.split() for l in b.read_text().splitlines()]
+    long = sum(math.hypot(*(float(f[k + 2]) - float(f[k]) for k in (3, 4))) for f in out if f[0] == "SEG")
+    vias = sum(f[0] == "VIA" for f in out)
+    print(f"dear all the way: {long:.1f} mm and {vias} vias for 34 mm")
+    return 33 < long < 36 and not vias
+
+
 if __name__ == "__main__":
     ok = [check(s, n) for s, n in ((1, 10), (2, 25), (3, 40), (4, 40), (5, 50), (6, 50))]
     ok += [check(s, 40, 12) for s in range(7, 13)]
-    ok.append(halfway())
+    ok += [halfway(), dear()]
     sys.exit(0 if all(ok) else "FAILED")

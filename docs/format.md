@@ -11,6 +11,8 @@ Plain text, one record a line, millimetres. Layers are numbered from 0 at the fr
 | `LAYER n weight` | tracks allowed here; a weight above 1 steers them elsewhere |
 | `CLASS width clearance viadia viadrill narrower` | numbered from 0; the last field is a narrower class for pins that are too tight, or -1 |
 | `NET id class flags name` | flags: 1 avoid vias (crystals), 2 may be narrow in tight places, 4 ground poured on two layers: gets a via beside other nets' vias, 8 RF line: stays on its layer and branches at pads only |
+| `LOOK` | route nothing, only write the `SHUT` records |
+| `NECK net x y` | the pin at x y is left by a long narrow lead where its rules allow one, so that the pins beside it get out |
 | `FENCE spacing` | ground vias along both sides of the RF lines, at most this far apart |
 | `OUTLINE poly` | board edge; inner rings are holes |
 | `PAD net mask clearance poly [bare x y]` | clearance includes keeping out of the solder mask opening, `bare` does not; x y is the middle of the part the pad is on |
@@ -33,11 +35,11 @@ Only sent when the board has custom rules that matter to a router. The board is 
 | `APART i c0 c1 ...` | clearance from EFF i to each EFF; -1 where the two never meet |
 | `PLACE p mask poly` | place p, numbered from 1; the bit after the last layer is the map for vias. Together they cover the board |
 | `AT p e0 e1 ...` | what each class comes to at place p: the number of classes plus the number of the EFF |
-| `REACH p doubts q...` | how many conditions may go either way at p, and the places a straight track from p may run into and still be judged as if it were all at p |
+| `REACH p doubts q...` | how unsure the conditions are at p (the side with less counts at a border), and the places a straight track from p may run into and still be judged as if it were all at p |
 | `GAPS c0 c1 ...` | what each EFF must keep from the fixed items that follow; without numbers: back to the floor |
 
 ## Out
 
-`SEG net layer x1 y1 x2 y2 width`, `VIA net x y diameter drill`, `MISSING net count`, `STITCH net x y diameter drill` (a ground via beside a signal via), `NARROW net`, `LONE count` (signal vias with no room for one), `BARE count` (places along RF lines with no room for one), `SHUT net x y` (a pin with no legal way out), `CUT count`.
+`SEG net layer x1 y1 x2 y2 width`, `VIA net x y diameter drill`, `MISSING net count`, `STITCH net x y diameter drill` (a ground via beside a signal via), `NARROW net`, `LONE count` (signal vias with no room for one), `BARE count` (places along RF lines with no room for one), `SHUT net x y` (a pin with no legal way out), `LAND net x y` (a wide track ends here, beside a small pad, and covers the pad's middle by its width: not to be made narrower), `CUT count`.
 
 Progress on standard output: `START nets joins`, `ROUND n conflicts missing seconds`, `TIDY`, `POUR gaps`, `DONE made joins length vias seconds`.
