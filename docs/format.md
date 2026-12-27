@@ -9,11 +9,13 @@ Plain text, one record a line, millimetres. Layers are numbered from 0 at the fr
 |---|---|
 | `BOARD x0 y0 w h grid layers edge hole viacost join` | grid origin and size, edge clearance, hole to hole spacing, cost of a via in grid steps, 1 for the joining pass |
 | `LAYER n weight` | tracks allowed here; a weight above 1 steers them elsewhere |
+| `SPARE n weight` | a second ground layer, opened only when some nets fit nowhere else |
 | `CLASS width clearance viadia viadrill narrower` | numbered from 0; the last field is a narrower class for pins that are too tight, or -1 |
 | `NET id class flags name` | flags: 1 avoid vias (crystals), 2 may be narrow in tight places, 4 ground poured on two layers: gets a via beside other nets' vias, 8 RF line: stays on its layer and branches at pads only |
 | `LOOK` | route nothing, only write the `SHUT` records |
 | `NECK net x y` | the pin at x y is left by a long narrow lead where its rules allow one, so that the pins beside it get out |
 | `FENCE spacing` | ground vias along both sides of the RF lines, at most this far apart |
+| `HOLE clearance` | room from the copper of other nets to the drill holes of the vias |
 | `OUTLINE poly` | board edge; inner rings are holes |
 | `PAD net mask clearance poly [bare x y]` | clearance includes keeping out of the solder mask opening, `bare` does not; x y is the middle of the part the pad is on |
 | `SOLID net mask clearance poly` | other fixed copper |
@@ -21,7 +23,7 @@ Plain text, one record a line, millimetres. Layers are numbered from 0 at the fr
 | `SEG net mask clearance x1 y1 x2 y2 width` | existing track |
 | `VIA net mask clearance x y diameter` | existing via |
 | `KEEP mask tracks vias poly` | rule area |
-| `SOFT mask cost count nets poly` | area for the nets listed; others stay out where there is another way |
+| `SOFT mask cost count nets poly` | area for the nets listed; others stay out where there is another way. Areas with the same mask, cost and nets may be merged |
 | `POUR net mask gap poly` | zone over most of the board |
 | `FILL net mask 0 poly` | what a zone really filled (joining pass) |
 
@@ -42,4 +44,4 @@ Only sent when the board has custom rules that matter to a router. The board is 
 
 `SEG net layer x1 y1 x2 y2 width`, `VIA net x y diameter drill`, `MISSING net count`, `STITCH net x y diameter drill` (a ground via beside a signal via), `NARROW net`, `LONE count` (signal vias with no room for one), `BARE count` (places along RF lines with no room for one), `SHUT net x y` (a pin with no legal way out), `LAND net x y` (a wide track ends here, beside a small pad, and covers the pad's middle by its width: not to be made narrower), `CUT count`.
 
-Progress on standard output: `START nets joins`, `ROUND n conflicts missing seconds`, `TIDY`, `POUR gaps`, `DONE made joins length vias seconds`.
+Progress on standard output: `START nets joins`, `ROUND n conflicts missing seconds`, `TIDY`, `FINISH open`, `LEFT open seconds`, `SPARE open`, `POUR gaps`, `DONE made joins length vias seconds`.

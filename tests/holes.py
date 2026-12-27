@@ -54,7 +54,7 @@ pad("H1", 15, 10, 6, drill=3.2, plated=False)
 for i in range(5):
     pad(f"A{i}", 3, 8 + i, 0.6, f"S{i}"); pad(f"B{i}", 27, 8 + i, 0.6, f"S{i}")
 r = go(b, "ring")
-tell("ring", r["after"] == {"errors": {}, "unconnected": 0}, r["after"])
+tell("ring", not r["after"]["errors"] and not r["after"]["unconnected"], r["after"])
 
 b, net, pad = board(30, 20)                             # pins behind a fence of ground vias, on both layers
 for i in range(4):
@@ -70,7 +70,7 @@ for l in (pcbnew.F_Cu, pcbnew.B_Cu):
 stays = go(b, "fence_stays") if "plugins" in engine and len(sys.argv) < 3 else None
 r = go(b, "fence", *(["--give-way"] if len(sys.argv) < 3 else []))
 left = [t for t in pcbnew.LoadBoard(str(out / "fence_done.kicad_pcb")).GetTracks() if t.Type() == pcbnew.PCB_VIA_T and t.GetNetname() == "GND"] if r["before"] else []
-ok = r["after"] == {"errors": {}, "unconnected": 0} and r.get("lifted") == len(fence) and len(r["off"]) <= 16 and len(left) >= len(fence) - len(r["off"])
+ok = not r["after"]["errors"] and not r["after"]["unconnected"] and r.get("lifted") == len(fence) and len(r["off"]) <= 16 and len(left) >= len(fence) - len(r["off"])
 tell("fence", ok, r["after"], "lifted", r.get("lifted"), "left off", len(r.get("off", [])), "ground vias now", len(left))
 if stays:
     tell("said so", stays["after"]["unconnected"] == 4 and stays["loose"] == len(fence) and not stays["lifted"] and not stays["off"], stays["after"], "loose", stays["loose"])

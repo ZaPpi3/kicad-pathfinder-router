@@ -10,7 +10,7 @@ No Java, no exporting and importing files.
 
 - **Have the finished board checked by a professional before production.** Mistakes are possible. A clean design rule check means the copper follows the rules you set, not that the circuit will work.
 - **Lay the important tracks by hand first**, as many as you can: power, ground returns, crystals, USB, HDMI and other fast pairs, RF lines and antennas, and anything analogue or sensitive. The router keeps what you have laid and works round it.
-- This is version 0.1.2, a beta. No board routed with it has been manufactured yet, only checked by KiCad.
+- This is version 0.1.3, a beta. No board routed with it has been manufactured yet, only checked by KiCad.
 
 ## What it does
 
@@ -58,13 +58,13 @@ Needs KiCad 10. The Windows and Linux (x64) router programs are in the zip. On o
 
 | KiCad demo board | To join | Freerouting: time | not joined | new errors | Pathfinder: time | not joined | new errors |
 |---|---|---|---|---|---|---|---|
-| sonde xilinx | 48 | 2.6 s | 1 | 2 | 7.4 s | 0 | 0 |
-| complex_hierarchy | 84 | 61.8 s | 14 | 2 | 9.4 s | 0 | 0 |
-| pic_programmer | 86 | 18.2 s | 1 | 27 | 11.1 s | 0 | 0 |
-| StickHub | 128 | 62.0 s | 7 | 33 | 14.3 s | 0 | 0 |
-| multichannel_mixer | 173 | 33.3 s | 0 | 5 | 11.4 s | 0 | 0 |
-| One-Air-Max | 316 | 63.3 s | 63 | 17 | 29.3 s | 0 | 0 |
-| coldfire kit | 478 | 63.1 s | 125 | 10 | 40.4 s | 0 | 0 |
+| sonde xilinx | 48 | 2.6 s | 1 | 2 | 6.3 s | 0 | 0 |
+| complex_hierarchy | 84 | 61.8 s | 14 | 2 | 7.4 s | 0 | 0 |
+| pic_programmer | 86 | 18.2 s | 1 | 27 | 8.5 s | 0 | 0 |
+| StickHub | 128 | 62.0 s | 7 | 33 | 12.2 s | 0 | 0 |
+| multichannel_mixer | 173 | 33.3 s | 0 | 5 | 9.9 s | 0 | 0 |
+| One-Air-Max | 316 | 63.3 s | 63 | 17 | 22.1 s | 0 | 0 |
+| coldfire kit | 478 | 63.1 s | 125 | 10 | 32.2 s | 0 | 0 |
 
 Same bare boards, same rules, 4 threads and a limit of 60 seconds each, on a six-core i5-10400F, against Freerouting 2.6.0. KiCad's own design rule check is the judge. Our times include that check, Freerouting's do not.
 
@@ -98,6 +98,7 @@ With KiCad's Python:
     python tests/reach.py OUT             # through KiCad: wide tracks into small pads, RF pins in a tight row
     python tests/holes.py OUT             # through KiCad: bare rings round holes, stitching vias that give way
     python tests/uses.py DEMOS OUT        # through KiCad, with KiCad's Python and its demo boards
+    python tests/again.py BOARD OUT       # through KiCad: removing old tracks and routing again
     python tests/habits.py BOARD...       # counts layout habits that a design rule check does not look at
     python tools/package.py       # the zip for KiCad
 

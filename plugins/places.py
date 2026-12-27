@@ -139,6 +139,13 @@ class Places:
             self.memo[k] = self.memo[(z[3], a[3], kind)] = max(v, MM(self.ds.m_MinClearance)) if kind == "clearance" else v
         return self.memo[k]
 
+    def hole(self):
+        """The most room any rule asks between a via hole of ours and copper of another net."""
+        if "hole_clearance" not in self.r.has:
+            return 0
+        vias = [self.thing("Via", s, VIAS, i) for i in self.states[VIAS] for s in range(len(self.sigs))]
+        return max(self.gap(v, o, "hole_clearance") for v in vias for o in self.partners())
+
     def sizes(self, t):
         """(full width or via size, narrowest or drill, edge clearance, forbidden)"""
         th, sig, l, _ = t

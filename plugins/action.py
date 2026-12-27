@@ -29,6 +29,7 @@ class Window(wx.Dialog):
         chosen = sum(p.IsSelected() for fp in board.GetFootprints() for p in fp.Pads()) + sum(fp.IsSelected() for fp in board.GetFootprints())
 
         self.limit = wx.SpinCtrl(self, min=1, max=600, initial=30)
+        self.limit.SetToolTip("For the routing. Filling zones and the design rule check come after it, from a few seconds to a minute or so.")
         self.only = wx.CheckBox(self, label="Only the nets of the selected parts and pads")
         self.only.Enable(bool(chosen)); self.only.SetValue(False)
         self.clear = wx.CheckBox(self, label="Remove existing tracks and vias first (locked ones stay)")
@@ -98,8 +99,9 @@ class Window(wx.Dialog):
             if self.board.GetFileName() and real.exists():
                 shutil.copy(real, work.with_suffix(ext))
         cmd = [python(), str(HERE / "engine.py"), str(work), str(self.tmp / ("routed_" + name)), "--minutes", str(self.limit.GetValue()),
-               "--result", str(self.tmp / "result.json"), "--stop", str(self.tmp / "stop"),
-               "--layers", ",".join(pcbnew.LayerName(self.cu[i]) for i in picked)]
+               "--result", str(self.tmp / "result.json"), "--stop", str(self.tmp / "stop")]
+        if picked != [i for i, on in enumerate(self.usual()) if on]:
+            cmd += ["--layers", ",".join(pcbnew.LayerName(self.cu[i]) for i in picked)]
         if self.only.GetValue():
             nets = {p.GetNetname() for fp in self.board.GetFootprints() for p in fp.Pads() if p.IsSelected() or fp.IsSelected()} - {""}
             (self.tmp / "nets.json").write_text(json.dumps(sorted(nets)), encoding="utf-8")
@@ -187,6 +189,8 @@ def place(board, res, clear):
     for t in old:                                       # not Delete(): that frees them, and KiCad still wants them for its undo list
         board.Remove(t)
     engine.GONE.extend(old + (engine.bare_drops(board) if clear else []))
+    if not res["items"]:
+        return pcbnew.Refresh()
     group = pcbnew.PCB_GROUP(board)
     group.SetName(TITLE + time.strftime(" %Y-%m-%d %H:%M"))
     board.Add(group)
@@ -201,6 +205,8 @@ def place(board, res, clear):
 
 
 def report(res):
+    if res.get("finished"):
+        return "Everything is connected already, so nothing was added."
     a, b = res["after"], res["before"]
     t = int(res["seconds"])
     took = f"{t // 60} min {t % 60} s" if t >= 60 else f"{t} s"
@@ -225,6 +231,10 @@ def report(res):
                 lines.append(f"There are {res['loose']} ground stitching vias on the board, and some may be in the way. Try again with \"Let ground stitching vias give way\" ticked.")
         if res["spare"]:
             lines.append("Layers not routed on: " + ", ".join(res["spare"]) + ". Ticking one or two of them gives more room, at the cost of cutting into any plane there.")
+    if res["adrift"]:
+        lines.append(f"Vias from before that touch nothing now, counted by KiCad as not connected: {len(res['adrift'])}, at " + ", ".join(f"{x:g} / {y:g}" for _, x, y in res["adrift"][:6]) + (" and more." if len(res["adrift"]) > 6 else ".") + " Delete them if they are not needed.")
+    if res["inner"]:
+        lines.append("Some nets fitted only through a second ground layer: " + ", ".join(f"{v:g} mm on {l}" for l, v in res["inner"].items()) + ".")
     some = lambda v, n=12: ", ".join(v[:n]) + (" and more" if len(v) > n else "")
     r = res.get("rules")
     if r:
@@ -240,6 +250,8 @@ def report(res):
             lines.append(f"RF tracks were kept to {r['width']:g} mm, 50 ohm over the nearest ground plane, where the rules allow it. That is an estimate, so have it checked.")
     for ref, nets in res["under"].items():
         lines.append(f"Under the crystal {ref}, for want of another way: " + ", ".join(nets[:12]) + ".")
+    if res["propped"]:
+        lines.append(f"Short tracks or vias added where the thermal spokes between a pad and its copper area were cut: {res['propped']}.")
     if res["stitched"]:
         lines.append(f"Ground vias added beside signal vias{' and along RF tracks' if res.get('rf') else ''}: {res['stitched']}." + (f" Signal vias with no room for one: {res['lone']}." if res["lone"] else ""))
     if res["lifted"]:
