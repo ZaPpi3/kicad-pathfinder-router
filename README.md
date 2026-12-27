@@ -10,7 +10,7 @@ No Java, no exporting and importing files.
 
 - **Have the finished board checked by a professional before production.** Mistakes are possible. A clean design rule check means the copper follows the rules you set, not that the circuit will work.
 - **Lay the important tracks by hand first**, as many as you can: power, ground returns, crystals, USB, HDMI and other fast pairs, RF lines and antennas, and anything analogue or sensitive. The router keeps what you have laid and works round it.
-- This is version 0.1.1, a beta. No board routed with it has been manufactured yet, only checked by KiCad.
+- This is version 0.1.2, a beta. No board routed with it has been manufactured yet, only checked by KiCad.
 
 ## What it does
 

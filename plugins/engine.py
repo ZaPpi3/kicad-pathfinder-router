@@ -881,6 +881,17 @@ def put_back(ex, vias, items):
 
 
 AWAY = 30       # what each step costs an RF track so near to another net's pad that no via fits between them
+def bare_drops(b):
+    """Take out teardrops with no track left in them. Returns them."""
+    tracks = [t for t in b.GetTracks() if t.Type() != pcbnew.PCB_VIA_T]
+    out = [z for z in b.Zones() if z.IsTeardropArea() and not any(
+        t.GetNetCode() == z.GetNetCode() and z.IsOnLayer(t.GetLayer()) and z.GetBoundingBox().Intersects(t.GetBoundingBox())
+        and z.Outline().Collide(t.GetEffectiveShape(t.GetLayer()), 0) for t in tracks)]
+    for z in out:
+        b.Remove(z)
+    return out
+
+
 GONE = []       # removed tracks stay referenced; freeing them upsets pcbnew
 
 

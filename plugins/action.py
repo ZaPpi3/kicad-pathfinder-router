@@ -182,12 +182,11 @@ class Window(wx.Dialog):
 
 def place(board, res, clear):
     """Put the finished tracks on the open board, in one group that can be deleted in one go."""
-    if clear:
-        for t in [t for t in board.GetTracks() if not t.IsLocked()]:
-            board.Delete(t)
     off = set(res["off"])
-    for t in [t for t in board.GetTracks() if off and t.m_Uuid.AsString() in off]:
-        board.Delete(t)
+    old = [t for t in board.GetTracks() if clear and not t.IsLocked() or t.m_Uuid.AsString() in off]
+    for t in old:                                       # not Delete(): that frees them, and KiCad still wants them for its undo list
+        board.Remove(t)
+    engine.GONE.extend(old + (engine.bare_drops(board) if clear else []))
     group = pcbnew.PCB_GROUP(board)
     group.SetName(TITLE + time.strftime(" %Y-%m-%d %H:%M"))
     board.Add(group)
