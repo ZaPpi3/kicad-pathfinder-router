@@ -18,6 +18,7 @@
 #include <iomanip>
 #include <iostream>
 #include <map>
+#include <queue>
 #include <random>
 #include <set>
 #include <sstream>
@@ -29,11 +30,11 @@ using namespace std;
 
 const double EPS = 1e-6, M = 0.0005, TIGHT = -0.0002;      // margin to fixed copper; for leads an exact fit is a fit, KiCad allows 0.0005
 inline double tune(const char *k, double d) { const char *v = getenv(k); return v ? atof(v) : d; }
-const double GREED = tune("GREED", 1.3), PRES0 = tune("PRES0", 0.5), PGROW = tune("PGROW", 1.8), PMAX = tune("PMAX", 30), FADE = tune("FADE", 1), HADD = tune("HADD", 1), SEED = tune("SEED", 1), SHARE = tune("SHARE", 0.5), KICK = tune("KICK", 25), SPOKE = tune("SPOKE", 1.5), ROOM = tune("ROOM", 0.3), BACK = tune("BACK", 1), VFIGHT = tune("VFIGHT", 2), VTIDY = tune("VTIDY", 10), NECK = tune("NECK", 4), WAIT = tune("WAIT", 4), WPART = tune("WPART", 0.25), QUICK = tune("QUICK", GREED), SHARP = tune("SHARP", 12), SIDE = tune("SIDE", 4), NEAR = tune("NEAR", 1), BLIND = tune("BLIND", 1), LANE = tune("LANE", 1.5), GAIN = tune("GAIN", 0.8), ROUNDS = tune("ROUNDS", 12), AROUND = tune("AROUND", 8), SQUEEZE = tune("SQUEEZE", 4);
+const double GREED = tune("GREED", 1.3), PRES0 = tune("PRES0", 0.5), PGROW = tune("PGROW", 1.8), CGROW = tune("CGROW", 1.3), PMAX = tune("PMAX", 30), FADE = tune("FADE", 1), HADD = tune("HADD", 1), SEED = tune("SEED", 1), SHARE = tune("SHARE", 0.5), KICK = tune("KICK", 25), SPOKE = tune("SPOKE", 1.5), ROOM = tune("ROOM", 0.3), BACK = tune("BACK", 1), VFIGHT = tune("VFIGHT", 2), VTIDY = tune("VTIDY", 10), NECK = tune("NECK", 4), WAIT = tune("WAIT", 4), WPART = tune("WPART", 0.25), CPART = tune("CPART", 0.75), QUICK = tune("QUICK", GREED), SHARP = tune("SHARP", 12), SIDE = tune("SIDE", 4), NEAR = tune("NEAR", 1), BLIND = tune("BLIND", 1), LANE = tune("LANE", 1.5), GAIN = tune("GAIN", 0.8), ROUNDS = tune("ROUNDS", 12), CROUNDS = tune("CROUNDS", 40), AROUND = tune("AROUND", 8), SQUEEZE = tune("SQUEEZE", 4), HOP = tune("HOP", 3), PVIAS = tune("PVIAS", 4), LWAIT = tune("LWAIT", 5), PWAIT = tune("PWAIT", 1.5), SWAIT = tune("SWAIT", 60), TRIES = tune("TRIES", 6), SPATIENCE = tune("SPATIENCE", 40), PGREED = tune("PGREED", 1.1);
 struct P { double x, y; };
 struct Class { double hw, clr, vr, drill; int alt; };       // half width, clearance, via radius, via drill, narrower class or -1
 enum Kind { SEG, VIA, POLY, FILL };
-struct Item { Kind kind; int net, mask; double r, clr; bool pad, opening = false; vector<P> p; P lo, hi; double bare = 0; P part{1e9, 0}; int end = -1; uint8_t back = 0; int gaps = -1; bool mute = false; };      // bare: clr without the solder mask; part: middle of the part it is on; end, back: see Lead; gaps: row of `rows`; mute: left only by its lead
+struct Item { Kind kind; int net, mask; double r, clr; bool pad, opening = false; vector<P> p; P lo, hi; double bare = 0; P part{1e9, 0}; int end = -1; uint8_t back = 0; int gaps = -1; bool trunk = false; int tie = -1; bool mute = false; };      // bare: clr without the solder mask; part: middle of the part it is on; end, back: see Lead; gaps: row of `rows`; mute: left only by its lead
 
 double G = 0.1, X0 = 0, Y0 = 0, EDGE = 0.3, H2H = 0.25, HOLE = 0, VIACOST = 25;      // HOLE: copper of others to the edge of a drill hole
 const double FWAIT = tune("FWAIT", 45);           // seconds without one more joined before finish() gives up
@@ -67,6 +68,8 @@ set<int> shy;                                   // nets that should not change l
 set<int> rf;                                    // nor should these, and they branch at pads only
 bool look = false;                              // only say which pins are shut in
 vector<pair<int, P>> necks;                     // pins to be left by a long narrow lead, to let the ones beside them out
+struct Pair { int p, n; double w, gap; int fat = -1, leg[2] = {-1, -1}; }; vector<Pair> pairs;      // two nets to lay side by side, fat: the class of the two as one track, leg: of each on its own, at the pair's width
+int FAT = 0;                                    // classes from here on are only for those
 double fence = 0;                               // ground vias at most this far apart along their tracks
 vector<vector<int32_t>> hard;                   // [class * L + layer] 0 free, net = only that net, -1 nobody
 vector<vector<int32_t>> hardV;                  // [class]
@@ -103,17 +106,25 @@ void bounds(Item &it) {
     it.lo = {1e9, 1e9}; it.hi = {-1e9, -1e9};
     for (P q : it.p) it.lo = {min(it.lo.x, q.x - it.r), min(it.lo.y, q.y - it.r)}, it.hi = {max(it.hi.x, q.x + it.r), max(it.hi.y, q.y + it.r)};
 }
+thread_local int row0 = 0, row1 = 1 << 30;      // the rows this thread sees to
 template <class F> void near(const Item &it, double r, F f) {
     int i0 = max(0, (int)floor((it.lo.x - r - X0) / G)), i1 = min(W - 1, (int)ceil((it.hi.x + r - X0) / G));
-    int j0 = max(0, (int)floor((it.lo.y - r - Y0) / G)), j1 = min(H - 1, (int)ceil((it.hi.y + r - Y0) / G));
+    int j0 = max(row0, (int)floor((it.lo.y - r - Y0) / G)), j1 = min({H - 1, row1, (int)ceil((it.hi.y + r - Y0) / G)});
     for (int j = j0; j <= j1; j++) for (int i = i0; i <= i1; i++) { int c = j * W + i; double d = dist(it, at(c)); if (d <= r) f(c, d); }
 }
 template <class F> void raster(const vector<P> &p, F f) {    // cells inside a polygon, by scan line
     double a = 1e9, b = -1e9; for (P q : p) a = min(a, q.y), b = max(b, q.y);
     vector<double> xs; int n = p.size();
-    for (int j = max(0, (int)ceil((a - Y0) / G)); j <= min(H - 1, (int)floor((b - Y0) / G)); j++) {
+    const int j0 = max(0, (int)ceil((a - Y0) / G)), j1 = min(H - 1, (int)floor((b - Y0) / G)); if (j0 > j1) return;
+    vector<vector<int>> begins(j1 - j0 + 1); vector<int> on;      // edges by the first row they can cross
+    for (int i = 0, k = n - 1; i < n; k = i++) if (p[i].y != p[k].y) { int j = max(j0, (int)ceil((min(p[i].y, p[k].y) - Y0) / G) - 1); if (j <= j1) begins[j - j0].push_back(i); }
+    for (int j = j0; j <= j1; j++) {
         double y = Y0 + j * G; xs.clear();
-        for (int i = 0, k = n - 1; i < n; k = i++) if ((p[i].y > y) != (p[k].y > y)) xs.push_back((p[k].x - p[i].x) * (y - p[i].y) / (p[k].y - p[i].y) + p[i].x);
+        on.insert(on.end(), begins[j - j0].begin(), begins[j - j0].end());
+        size_t keep = 0;
+        for (int i : on) { int k = i ? i - 1 : n - 1; if (max(p[i].y, p[k].y) <= y) continue; on[keep++] = i;
+            if ((p[i].y > y) != (p[k].y > y)) xs.push_back((p[k].x - p[i].x) * (y - p[i].y) / (p[k].y - p[i].y) + p[i].x); }
+        on.resize(keep);
         sort(xs.begin(), xs.end());
         for (size_t i = 0; i + 1 < xs.size(); i += 2)
             for (int x = max(0, (int)ceil((xs[i] - X0) / G)); x <= min(W - 1, (int)floor((xs[i + 1] - X0) / G)); x++) f(j * W + x);
@@ -121,7 +132,7 @@ template <class F> void raster(const vector<P> &p, F f) {    // cells inside a p
 }
 void own(int32_t &c, int net) { if (c == 0) c = net; else if (c != net) c = -1; }
 
-struct Path : vector<int> { vector<char> slim; };      // nodes, and which of them are drawn in the narrower class (empty: none)
+struct Path : vector<int> { vector<char> slim; int cl = -1; bool fat = false; };      // nodes, and which of them are drawn in the narrower class (empty: none); cl: a class of its own; fat: a pair as one track, its vias are paths of their own
 struct Net {
     int id = 0, c = 0;
     bool neck = false;                          // has a pin too tight for its width: narrower track there
@@ -135,6 +146,8 @@ struct Net {
     int missing = 0;                            // joins with no way through
     int toPour = 0;                             // layers with a pour of this net: any via into one will do
     vector<int> vias;                           // cells
+    int link = -1;                              // the middle of a pair, see Link; -2: given up, its nets go one by one
+    vector<array<int, 4>> way;                  // layer, cell, heading of each step, and which side the first net is on
     bool extra = false;                         // joins up a cut pour: gives way to the rest, the joining pass can still do it
 };
 unordered_map<int, vector<uint16_t>> pour;      // net -> layers poured at each cell
@@ -183,7 +196,7 @@ map<double, Brush> brushes; map<double, vector<Off>> discs;       // by radius
 const Brush *brushOf(double r) { auto it = brushes.find(r); if (it == brushes.end()) it = brushes.emplace(r, brush(r)).first; return &it->second; }
 const vector<Off> *discOf(double r) { auto it = discs.find(r); if (it == discs.end()) it = discs.emplace(r, disc(r, 0, 0)).first; return &it->second; }
 
-int clsAt(const Net &n, const Path &p, size_t i) { return i < p.slim.size() && p.slim[i] ? cls[n.c].alt : n.c; }
+int clsAt(const Net &n, const Path &p, size_t i) { return p.cl >= 0 ? p.cl : i < p.slim.size() && p.slim[i] ? cls[n.c].alt : n.c; }
 int dirOf(int d) { for (int g = 0; g < 8; g++) if (d == DY[g] * W + DX[g]) return g; return -1; }
 int wide_ = 0;                                  // no brush reaches further than this many cells
 // Every cell counts once per net and map. With `beside`: n.paths are only a part of the net, and what the rest of it covers already counts.
@@ -227,7 +240,7 @@ void stamp(const Net &n, int sgn, const vector<Path> *beside = nullptr) {
             } }
     };
     auto holes = [&](vector<uint8_t> &m, const vector<const vector<Off> *> &d, int to, int l) {
-        for (auto &p : dry ? *beside : n.paths) for (size_t i = 0; i + 1 < p.size(); i++) if (p[i + 1] / N != p[i] / N) { int c = p[i] % N, e = effAt(n.c, L, c); if (dry && away(c)) continue; targets(to, l, c);
+        for (auto &p : dry ? *beside : n.paths) for (size_t i = 0; i + 1 < p.size(); i++) if (p[i + 1] / N != p[i] / N) { if (p.fat) break; int c = p[i] % N, e = effAt(p.cl >= 0 ? p.cl : n.c, L, c); if (dry && away(c)) continue; targets(to, l, c);
             for (int j = 0; j < fn; j++) put(m, *d[e * NE + fs[j]], c, to, fs[j]); } };
     for (int m = 0; m < NC; m++) if (needed[m]) {
         for (int l = 0; l < L; l++) if (routable[l]) { if (own != kin.end()) also = &own->second[m * L + l]; markv++;
@@ -242,7 +255,7 @@ void stamp(const Net &n, int sgn, const vector<Path> *beside = nullptr) {
 void restamp(const Net &a, const Net &b) {
     if (in_use->kin.count(a.id)) { stamp(a, -1); stamp(b, 1); return; }        // two counts to keep there
     Net gone, come; gone.id = come.id = a.id; gone.c = come.c = a.c; vector<Path> both; vector<char> used(b.paths.size(), 0);
-    for (auto &p : a.paths) { size_t j = 0; while (j < b.paths.size() && (used[j] || b.paths[j].size() != p.size() || b.paths[j].slim != p.slim || b.paths[j] != p)) j++;
+    for (auto &p : a.paths) { size_t j = 0; while (j < b.paths.size() && (used[j] || b.paths[j].size() != p.size() || b.paths[j].slim != p.slim || b.paths[j].cl != p.cl || b.paths[j] != p)) j++;
         if (j < b.paths.size()) used[j] = 1, both.push_back(p); else gone.paths.push_back(p); }
     for (size_t j = 0; j < b.paths.size(); j++) if (!used[j]) come.paths.push_back(b.paths[j]);
     stamp(gone, -1, &both); stamp(come, 1, &both);
@@ -434,6 +447,7 @@ bool walledIn(Search &S, const Net &n, const vector<vector<int>> &left, int from
 }
 // Keep the paths that are clear, drop the others and whatever hung on them.
 void prune(Net &n) {
+    if (n.link != -1) { if (any_of(n.bad.begin(), n.bad.end(), [](char b) { return b; })) n.paths.clear(); return; }      // a pair goes as a whole
     unordered_map<int, int> on; vector<Path> keep;
     for (size_t i = 0; i < n.paths.size(); i++) if (i >= n.bad.size() || !n.bad[i]) keep.push_back(n.paths[i]);
     if (n.toPour || keep.empty()) { n.paths = keep; return; }
@@ -446,8 +460,13 @@ void prune(Net &n) {
     n.paths = keep;
 }
 // Join up what is not joined yet. fresh: forget the old paths first.
+void routeLink(Net &n, double pres, bool fresh, bool block, double greed);
+double split(const Pair &q, const vector<array<int, 4>> &v, vector<struct Trunk> &out);
+unordered_map<int, int> feet;                   // node -> link * 2 + end: where one net of a pair leaves the side by side part
+const double OWNPINS = 5;                        // mm, its pins are no further away than this
 void route(Search &S, Net &n, double pres, bool fresh, bool block = false, double greed = 0) {
     if (greed == 0) greed = block ? 1 : GREED;
+    if (n.link != -1) return routeLink(n, pres, fresh, block, greed);
     if (fresh) n.paths.clear(); else prune(n);
     n.bad.clear(); n.vias.clear(); n.missing = n.lost;
     Path p;
@@ -480,6 +499,17 @@ void route(Search &S, Net &n, double pres, bool fresh, bool block = false, doubl
     vector<Path> kept, wait_; swap(kept, n.paths);      // one may hang on another that comes later; those that only hold each other go
     for (bool more = true; more && !kept.empty(); swap(kept, wait_), wait_.clear()) { more = false;
         for (auto &q : kept) if (any_of(q.begin(), q.end(), [&](int k) { return piece(k) >= 0; })) lay(q), n.paths.push_back(move(q)), more = true; else wait_.push_back(move(q)); }
+    if (!feet.empty()) {                        // first each end of a pair to a pin beside it, then its middle joins the two ends
+        map<int, vector<int>> ends; vector<char> bare(n.comps.size(), 0);
+        for (size_t i = 0; i < n.comps.size(); i++) for (int k : n.comps[i]) if (auto f = feet.find(k); f != feet.end()) ends[f->second / 2].push_back(i), bare[i] = n.comps[i].size() == 1;
+        auto pinned = [&](int t) { for (size_t i = 0; i < n.comps.size(); i++) if (!bare[i] && root(i) == t) return true; return false; };
+        for (auto &e : ends) for (int i : e.second) { const int t = root(i); if (pinned(t)) continue;
+            const P f = at(n.comps[i][0] % N); vector<int> dst;
+            for (size_t j = 0; j < left.size(); j++) if (!left[j].empty() && pinned(j)) for (int k : left[j]) { const P o = at(k % N); if (hypot(o.x - f.x, o.y - f.y) < OWNPINS) dst.push_back(k); }
+            S.around = OWNPINS / 2; if (!dst.empty() && astar(S, greed, n, left[t], dst, pres, block, p)) n.paths.push_back(p), lay(p); else n.missing++; }
+        S.around = 0;
+        for (auto &e : ends) for (int i : e.second) { const int a = root(e.second[0]), b = root(i); if (a != b) par[b] = a, left[a].insert(left[a].end(), left[b].begin(), left[b].end()), left[b].clear(); }
+    }
     auto smallest = [&] { int b = -1; for (size_t i = 0; i < left.size(); i++) if (!left[i].empty() && (b < 0 || left[i].size() < left[b].size())) b = i; return b; };
     vector<int> gone;                           // other nets are never walls here, so these will not get out later either
     int t = smallest(); if (t < 0) return;
@@ -514,7 +544,7 @@ int conflicts(Net &n, bool addHist, int own = 0) {             // own: 1 if the 
         for (size_t i = 0; i < p.size(); i++) {
             int l = p[i] / N, c = p[i] % N, m = clsAt(n, p, i) * L + l;
             if (routable[l] && occ[m][c] > (mine != kin.end() ? mine->second[m][c] : own)) { k++; if (addHist) hist[l][c] += (float)HADD; }
-            if (i + 1 < p.size() && p[i + 1] / N != l && occV[n.c][c] - (mine != kin.end() ? mine->second[NC * L + n.c][c] : 0) > own) { k++; if (addHist) histV[c] += (float)HADD; }
+            if (const int v = p.cl >= 0 ? p.cl : n.c; !p.fat && i + 1 < p.size() && p[i + 1] / N != l && occV[v][c] - (mine != kin.end() ? mine->second[NC * L + v][c] : 0) > own) { k++; if (addHist) histV[c] += (float)HADD; }
         }
         n.bad[j] = k > was; }
     return k;
@@ -537,6 +567,7 @@ bool load(const char *file) {
             if (few & 8) rf.insert(id);
             netCls[id] = c; netName[id] = nm; }
         else if (t == "FENCE") s >> fence;
+        else if (t == "PAIR") { Pair q; s >> q.p >> q.n >> q.w >> q.gap; pairs.push_back(q); }
         else if (t == "HOLE") s >> HOLE;
         else if (t == "LOOK") look = true;
         else if (t == "NECK") { int id; P p; s >> id >> p.x >> p.y; necks.push_back({id, p}); }
@@ -555,6 +586,17 @@ bool load(const char *file) {
         else if (t == "GAPS") { auto it = known.find(line); if (it == known.end()) { vector<double> v; double x; while (s >> x) v.push_back(x); it = known.emplace(line, v.empty() ? -1 : (int)rows.size()).first; if (!v.empty()) rows.push_back(v); } gaps = it->second; }
     }
     if (N <= 0 || cls.empty()) return false;
+    if (place.size()) pairs.clear();
+    for (auto &q : pairs) for (int h = 0; h < 2; h++) { const int id = h ? q.n : q.p; if (!netCls.count(id)) return false;
+        Class c = cls[q.leg[h] = netCls[id]]; if (q.w / 2 <= c.hw + EPS) continue;      // wider than the net's own tracks, wider than its via perhaps
+        c.hw = q.w / 2; c.alt = -1; q.leg[h] = -1;
+        for (size_t i = 0; i < cls.size() && q.leg[h] < 0; i++) if (cls[i].hw == c.hw && cls[i].clr == c.clr && cls[i].vr == c.vr && cls[i].drill == c.drill) q.leg[h] = i;
+        if (q.leg[h] < 0) q.leg[h] = cls.size(), cls.push_back(c); }
+    FAT = cls.size();
+    for (auto &q : pairs) {
+        const Class &a = cls[netCls[q.p]], &b = cls[netCls[q.n]]; Class c{q.w / 2 + (q.w + q.gap) / 2 / 0.92388, max(a.clr, b.clr), max(a.vr, b.vr), max(a.drill, b.drill), -1};
+        for (size_t i = FAT; i < cls.size() && q.fat < 0; i++) if (cls[i].hw == c.hw && cls[i].clr == c.clr && cls[i].vr == c.vr && cls[i].drill == c.drill) q.fat = i;      // at a bend the outer corner is that bit further out: cos 22.5
+        if (q.fat < 0) q.fat = cls.size(), cls.push_back(c); }
     NC = cls.size();
     if (effs.empty() || place.empty()) { effs.clear(); place.clear(); for (auto &c : cls) effs.push_back({c.hw, c.clr, c.vr, c.drill, EDGE, false}); }
     NE = effs.size();
@@ -580,6 +622,7 @@ bool cuts(const Item &it, int c, double d, double r, double over = 0, const vect
     return false;
 }
 
+int cores() { const char *v = getenv("PATHFINDER_THREADS"); return max(1, min(8, v ? atoi(v) : (int)thread::hardware_concurrency())); }
 double reach = 0;                               // furthest that any copper keeps a track or via away
 void wall(const Item &it) {
     if (it.kind == FILL) return;
@@ -604,14 +647,38 @@ void wall(const Item &it) {
         }
     });
 }
+double edgeReach = 0;
+void measure(int from, int to) { reach = edgeReach = 0; for (int i = from; i < to; i++) { auto &e = effs[i]; reach = max({reach, max(e.hw, e.vr + H2H) + e.clr, e.drill / 2 + HOLE}); edgeReach = max(edgeReach, e.edge); } }
+void drawItems() {
+    const int hands = cores(); vector<thread> pool;
+    auto strip = [&](int t) { row0 = (int)((long long)H * t / hands); row1 = (int)((long long)H * (t + 1) / hands) - 1; for (auto &it : items) wall(it); row0 = 0; row1 = 1 << 30; };
+    for (int t = 1; t < hands; t++) pool.emplace_back(strip, t);
+    strip(0); for (auto &t : pool) t.join();
+}
+void drawEdge() {
+    vector<uint8_t> in(N, outline.empty());
+    for (auto &o : outline) raster(o, [&](int c) { in[c] ^= 1; });          // holes in the board flip back
+    for (int c = 0; c < N; c++) if (!in[c]) { for (auto &h : hard) if (h.size()) h[c] = -1; for (auto &h : hardV) if (h.size()) h[c] = -1; }
+    for (auto &o : outline) for (size_t i = 0, j = o.size() - 1; i < o.size(); j = i++) {
+        Item it; it.kind = SEG; it.r = 0; it.p = {o[j], o[i]}; bounds(it);
+        near(it, reach + edgeReach, [&](int c, double d) { for (int m = 0; m < NC; m++) if (needed[m]) {
+            for (int l = 0; l < L; l++) if (routable[l]) { const Eff &e = effs[effAt(m, l, c)]; if (d < e.edge + e.hw) hard[m * L + l][c] = -1; }
+            const Eff &v = effs[effAt(m, L, c)]; if (d < v.edge + v.vr) hardV[m][c] = -1; } });
+    }
+    for (auto &o : outline) for (size_t i = 0, j = o.size() - 1; i < o.size(); j = i++) {      // round its inner corners
+        Item it; it.kind = SEG; it.r = 0; it.p = {o[j], o[i]}; bounds(it);
+        near(it, reach + edgeReach, [&](int c, double d) { if (c < W || c >= N - W) return; for (int m = 0; m < NC; m++) if (needed[m]) for (int l = 0; l < L; l++) if (routable[l]) {
+            auto &h = hard[m * L + l]; const Eff &e = effs[effAt(m, l, c)]; if (h[c] != -1 && cuts(it, c, d, e.edge + e.hw, 0.0004, &h)) h[c] = -1; } });
+    }
+}
 void walls() {
     auto &[occ, occV, hist, histV, kin, mark, markv] = shared; (void)kin; (void)markv;
     hard.assign(NC * L, {}); occ.assign(NC * L, {}); hardV.assign(NC, {}); occV.assign(NC, {});
     for (int m = 0; m < NC; m++) if (needed[m]) { hardV[m].assign(N, 0); occV[m].assign(N, 0); for (int l = 0; l < L; l++) hard[m * L + l].assign(N, 0), occ[m * L + l].assign(N, 0); }
     bias.assign(L, vector<float>(N, 0)); histV.assign(N, 0);
     mark.assign(N, 0);
-    reach = 0; double edge = 0; for (auto &e : effs) reach = max({reach, max(e.hw, e.vr + H2H) + e.clr, e.drill / 2 + HOLE}), edge = max(edge, e.edge);
-    for (auto &it : items) wall(it);
+    measure(0, place.empty() ? FAT : NE);
+    drawItems();
     // Leave the thermal spokes of pads in a pour alone where there is another way.
     for (auto &it : items) if (it.pad && pour.count(it.net)) {
         const auto &pr = pour[it.net];
@@ -632,20 +699,7 @@ void walls() {
     if (soft.size()) guard.assign(L, vector<uint16_t>(N, 0));
     for (size_t i = 0; i < soft.size(); i++) for (auto &p : soft[i].p) raster(p, [&](int c) { for (int l = 0; l < L; l++) if (soft[i].mask >> l & 1) guard[l][c] = i + 1; });
     hist = bias;
-    vector<uint8_t> in(N, outline.empty());
-    for (auto &o : outline) raster(o, [&](int c) { in[c] ^= 1; });          // holes in the board flip back
-    for (int c = 0; c < N; c++) if (!in[c]) { for (auto &h : hard) if (h.size()) h[c] = -1; for (auto &h : hardV) if (h.size()) h[c] = -1; }
-    for (auto &o : outline) for (size_t i = 0, j = o.size() - 1; i < o.size(); j = i++) {
-        Item it; it.kind = SEG; it.r = 0; it.p = {o[j], o[i]}; bounds(it);
-        near(it, reach + edge, [&](int c, double d) { for (int m = 0; m < NC; m++) if (needed[m]) {
-            for (int l = 0; l < L; l++) if (routable[l]) { const Eff &e = effs[effAt(m, l, c)]; if (d < e.edge + e.hw) hard[m * L + l][c] = -1; }
-            const Eff &v = effs[effAt(m, L, c)]; if (d < v.edge + v.vr) hardV[m][c] = -1; } });
-    }
-    for (auto &o : outline) for (size_t i = 0, j = o.size() - 1; i < o.size(); j = i++) {      // round its inner corners
-        Item it; it.kind = SEG; it.r = 0; it.p = {o[j], o[i]}; bounds(it);
-        near(it, reach + edge, [&](int c, double d) { if (c < W || c >= N - W) return; for (int m = 0; m < NC; m++) if (needed[m]) for (int l = 0; l < L; l++) if (routable[l]) {
-            auto &h = hard[m * L + l]; const Eff &e = effs[effAt(m, l, c)]; if (h[c] != -1 && cuts(it, c, d, e.edge + e.hw, 0.0004, &h)) h[c] = -1; } });
-    }
+    drawEdge();
     if (place.size()) for (int m = 0; m < NC; m++) if (needed[m]) for (int c = 0; c < N; c++) { for (int l = 0; l < L; l++) if (effs[effAt(m, l, c)].no) hard[m * L + l][c] = -1; if (effs[effAt(m, L, c)].no) hardV[m][c] = -1; }
     double most = 0;                            // reach of the widest brush
     for (int i = 0; i < NE; i++) for (int j = 0; j < NE; j++) {
@@ -749,6 +803,267 @@ bool addLeads(Search &S, const vector<Net> &nets) {
     return below || !leads.empty();
 }
 
+// Differential pairs. The two nets run as one fat track, a net of its own that is argued out with all the others. Only its ends
+// are fixed beforehand: from there on route() takes each of the two nets to its own pins. At the very end the fat track is split.
+struct Shape {                                  // sizes in cells, for a heading along the grid and one across it
+    double s, clr, ul[2]; int off[2], node[2], back[2], flare[2], keep[2], bend; bool canVia;      // s: from the middle to either track; off: to the vias; node: to where the nets take over, `back` further on; flare: straight before a via; keep: fixed at the ends
+    Shape(const Pair &q) { const Class &F = cls[q.fat]; s = (q.w + q.gap) / 2; clr = F.clr; ul[0] = G; ul[1] = G * sqrt(2.0);
+        const double dv = max({s, F.vr + clr / 2 + M, (F.drill + H2H) / 2 + M, F.vr + clr + q.w / 2 - s + M}), dn = max({s, q.w + clr - s + M, (q.w + clr) / 2 + M});
+        bend = max(1, (int)ceil(2 * s * tan(atan(1.0) / 2) / G - EPS));
+        for (int d = 0; d < 2; d++) { off[d] = (int)ceil(dv / ul[d] - EPS); node[d] = (int)ceil(dn / ul[d] - EPS); back[d] = max(1, (int)ceil((node[d] * ul[d] - s) / ul[d] - EPS));
+            flare[d] = (int)ceil((off[d] * ul[d] - s) / ul[d] - EPS) + (bend + 1) / 2; keep[d] = (int)ceil((F.hw + clr + max(cls[netCls[q.p]].hw, cls[netCls[q.n]].hw)) / ul[d]) + 1; }
+        canVia = max(flare[0], flare[1]) < 30; }
+    bool fits() const { return max({bend, keep[0], keep[1]}) < 30; }
+};
+struct Port { int l, k, g, side; float cost; P a, b; bool swap; };      // where the two begin to run side by side; swap: the wrong way round for the pins, one has to hop over the other
+struct Link { int pair, id; Port s, t; int job; bool live = true; }; vector<Link> links;
+vector<vector<int32_t>> clean, cleanV;           // `hard` and `hardV` without the ends of the pairs
+vector<char> single, twin;                      // classes needed for nets, and for pairs
+struct Trunk { int net, layer; double w; P a, b; double drill; };       // layer -1: via
+struct Near {                                   // fixed copper by place
+    static constexpr double B = 2; map<pair<int, int>, vector<int>> at; size_t had = 0;
+    void more() { for (; had < items.size(); had++) { auto &o = items[had]; if (o.kind == FILL) continue;
+        for (int x = (int)floor((o.lo.x - 1) / B); x <= (int)floor((o.hi.x + 1) / B); x++) for (int y = (int)floor((o.lo.y - 1) / B); y <= (int)floor((o.hi.y + 1) / B); y++) at[{x, y}].push_back(had); } }
+    // May a track of net go straight from a to b? friend_: the other half, whose tracks (not pads) may be closer.
+    bool clear(int net, int friend_, int l, P a, P b, double hw, double clr) const {
+        const double len = hypot(b.x - a.x, b.y - a.y);
+        for (double s = 0;;) { const P q{a.x + (len > 0 ? (b.x - a.x) * s / len : 0), a.y + (len > 0 ? (b.y - a.y) * s / len : 0)}; double room = 0.8;
+            auto v = at.find({(int)floor(q.x / B), (int)floor(q.y / B)});
+            if (v != at.end()) for (int i : v->second) { auto &o = items[i]; if (!(o.mask >> l & 1) || (o.clr >= 0 && o.net == net) || (o.clr < 0 && !(o.net & 1)) || (o.trunk && o.net == friend_)) continue;
+                const double d = dist(o, q) - hw - (o.clr < 0 ? 0 : max(o.clr, clr)); if (d < TIGHT) return false; room = min(room, d); }
+            if (s >= len) return true;
+            s = min(len, s + max(0.01, room)); } }
+} fixed_;
+int leftOf(int c, int g, int k) { return c + k * (DX[g] * W - DY[g]); }      // k cells to the left of the heading
+P unit(int g) { const double m = hypot(DX[g], DY[g]); return {DX[g] / m, DY[g] / m}; }
+// Cells of a track from its via in towards the line it keeps beside the other. along: 1 with the heading, -1 against it; sg: 1 if it is the one on the left.
+vector<int> stub(const Shape &z, int k, int g, int sg, int along) {
+    const int d = g > 3; int x = along * DX[g] + sg * DY[g], y = along * DY[g] - sg * DX[g]; if (d) x /= 2, y /= 2;
+    vector<int> v; const int n = (int)ceil((z.off[d] * z.ul[d] - z.s) / (d ? G / sqrt(2.0) : G) - EPS); for (int i = 0, c = leftOf(k, g, sg * z.off[d]); i <= n; i++) v.push_back(c + i * (y * W + x));
+    return v; }
+
+thread_local set<int> barred;                   // no layer change here: the pair would come back past its own vias
+bool findWay(const Pair &q, int id, const vector<Port> &start, const vector<Port> &goal, bool fixed, double pres, bool block, double greed, double around, int most_, vector<array<int, 4>> &way) {
+    const Shape z(q); const int cp = q.leg[0], cn = q.leg[1]; const auto &occ = in_use->occ, &occV = in_use->occV; const auto &hist = in_use->hist; const auto &histV = in_use->histV;
+    const int rim = max({z.off[0], z.off[1], z.node[0], z.node[1]}) + max(z.back[0], z.back[1]) + 2;
+    array<int, 4> box{W, H, -1, -1}, in_; for (auto &t : goal) { const int x = t.k % W, y = t.k / W; box = {min(box[0], x), min(box[1], y), max(box[2], x), max(box[3], y)}; }
+    in_ = box; for (auto &t : start) { const int x = t.k % W, y = t.k / W; in_ = {min(in_[0], x), min(in_[1], y), max(in_[2], x), max(in_[3], y)}; }
+    { const int m = around > 0 ? (int)(around / G) : W + H; in_ = {max(rim + 1, in_[0] - m), max(rim + 1, in_[1] - m), min(W - 2 - rim, in_[2] + m), min(H - 2 - rim, in_[3] + m)}; }
+    auto in = [&](int c) { const int x = c % W, y = c / W; return x >= in_[0] && y >= in_[1] && x <= in_[2] && y <= in_[3]; };
+    auto free_ = [&](int l, int k) { const int h = hard[q.fat * L + l][k]; return (!h || h == id) && !(block && occ[q.fat * L + l][k]); };
+    vector<float> toll(soft.size() + 1, 0); for (size_t i = 0; i < soft.size(); i++) if (!soft[i].own.count(q.p) && !soft[i].own.count(q.n)) toll[i + 1] = soft[i].cost;
+    auto hopVia = [&](int a, int b) { return z.canVia && !(hardV[cp][a] && hardV[cp][a] != q.p) && !(hardV[cn][b] && hardV[cn][b] != q.n) && !(block && (occV[cp][a] || occV[cn][b])); };
+    auto cost = [&](int l, int k, int g) { const float base = (g > 3 ? 1.4142f : 1) * layerCost[l]; float w = base * (1 + hist[l][k]) * (1 + (float)pres * occ[q.fat * L + l][k]); if (!guard.empty()) w += base * toll[guard[l][k]]; return w; };
+    // How far it is to the goal from every point if only it could turn on the spot. With that to go by the search below hardly strays.
+    const int x0 = in_[0], y0 = in_[1], rw = in_[2] - x0 + 1, rh = in_[3] - y0 + 1; if (rw < 2 || rh < 2) return false;
+    auto cell = [&](int l, int k) { return ((size_t)l * rh + k / W - y0) * rw + k % W - x0; };
+    vector<float> rest((size_t)L * rw * rh, 1e18f); float seen = 0;
+    {   priority_queue<pair<float, long long>, vector<pair<float, long long>>, greater<>> far; vector<char> want((size_t)L * rw * rh, 0); int left = 0; float last = 1e18f;
+        for (auto &t : start) if (in(t.k) && !want[cell(t.l, t.k)]) want[cell(t.l, t.k)] = 1, left++;
+        auto put = [&](int l, int k, float d) { float &v = rest[cell(l, k)]; if (d < v) v = d, far.push({d, (long long)l * N + k}); };
+        for (auto &t : goal) if (in(t.k)) put(t.l, t.k, t.cost);
+        while (!far.empty()) { const auto [d, u] = far.top(); far.pop(); const int l = u / N, k = u % N; if (d > rest[cell(l, k)]) continue;
+            seen = d; if (d > last) break;
+            if (want[cell(l, k)]) { want[cell(l, k)] = 0; last = min(last, d + 60 + d * 0.3f); if (!--left) break; }
+            float w[8]; for (int g = 0; g < 2; g++) w[g * 4] = cost(l, k, g * 4);
+            for (int g = 0; g < 8; g++) { const int v = k - DY[g] * W - DX[g]; if (in(v) && free_(l, v)) put(l, v, d + w[g > 3 ? 4 : 0]); }
+            if (z.canVia && !barred.count(k)) for (int o = 0; o < L; o++) if (o != l && routable[o] && free_(o, k)) put(o, k, d + (float)(PVIAS * VIACOST)); }
+        if (last > 1e17f) return false; }
+    // Do the two get from the pins to there? out: 1 leaving, -1 arriving.
+    auto fan = [&](const Port &t, int out) { if (fixed) return true;
+        const int d = t.g > 3, c = t.k - out * z.back[d] * (DY[t.g] * W + DX[t.g]); const P u = unit(t.g), m = at(t.k);
+        for (int h = 0; h < 2; h++) { const int net = h ? q.n : q.p, cl = netCls[net], sg = (h ? -1 : 1) * t.side, k = leftOf(c, t.g, sg * z.node[d]), hd = hard[cl * L + t.l][k]; if (hd && hd != net) return false;
+            const P e = at(k), f{m.x - sg * z.s * u.y, m.y + sg * z.s * u.x};
+            if ((!t.swap && !fixed_.clear(net, 0, t.l, h ? t.b : t.a, e, min(cls[cl].hw, q.w / 2), 0)) || !fixed_.clear(net, 0, t.l, e, f, q.w / 2, z.clr)) return false; }
+        return true; };
+    // The two spread out to their vias and come together again.
+    auto spread = [&](int l, int k, int g, int sd, int dir) { const int d = g > 3; const double f = z.off[d] * z.ul[d] - z.s; const P u = unit(g), m = at(k);
+        for (int h = 0; h < 2; h++) { const int sg = (h ? -1 : 1) * sd; const P v = at(leftOf(k, g, sg * z.off[d])), e{m.x + dir * u.x * f - sg * z.s * u.y, m.y + dir * u.y * f + sg * z.s * u.x}; if (!fixed_.clear(h ? q.n : q.p, h ? q.p : q.n, l, v, e, q.w / 2, z.clr)) return false; }
+        return true; };
+    // What the tracks at a via meet, or -1 for no way.
+    auto met = [&](int l, int k, int g, int sd, int along) { float w = 0; for (int h = 0; h < 2; h++) for (int c : stub(z, k, g, (h ? -1 : 1) * sd, along)) { const int o = occ[(h ? cn : cp) * L + l][c]; if (block && o) return -1.f; w += hist[l][c] + (float)pres * o; } return w; };
+    auto spot = [&](int l, int k, int g, int sd) { return (((long long)l * N + k) * 8 + g) * 2 + (sd > 0); };
+    struct St { float g; int up, at, l, k; int8_t dir, side, run; bool via; int port; }; vector<St> st;
+    vector<pair<long long, int>> table(1 << 14, {-1, 0}); size_t used = 0;      // where in `best`
+    auto find_ = [&](long long key) { const size_t m = table.size() - 1; size_t i = (size_t)(key * 0x9E3779B97F4A7C15ULL >> 20) & m; while (table[i].first >= 0 && table[i].first != key) i = (i + 1) & m; return i; };
+    auto grow = [&] { vector<pair<long long, int>> was(table.size() * 2, {-1, 0}); swap(was, table); for (auto &e : was) if (e.first >= 0) table[find_(e.first)] = e; };
+    unordered_map<long long, int> ends; for (size_t i = 0; i < goal.size(); i++) { auto &t = goal[i]; auto [e, fresh] = ends.insert({spot(t.l, t.k, t.g, t.side), (int)i}); if (!fresh && t.cost < goal[e->second].cost) e->second = i; }
+    priority_queue<pair<float, int>, vector<pair<float, int>>, greater<>> open;
+    auto ahead_ = [&](int l, int k) { return (float)greed * min(rest[cell(l, k)], seen); };
+    const int most = max({z.bend, z.flare[0], z.flare[1], z.keep[0], z.keep[1]});
+    // For each place, heading and side the best cost by how long it has run straight. A longer run at no more cost can do all a shorter one can.
+    const int low = min({0, z.bend - z.flare[0], z.bend - z.flare[1], z.bend - z.keep[0], z.bend - z.keep[1]}), runs = most - low + 1; vector<float> best;
+    auto beaten = [&](int b, int run, float g, bool same) { const float *v = &best[(size_t)b * runs]; for (int i = run - low + !same; i < runs; i++) if (v[i] <= g) return true; return false; };
+    auto add = [&](float g, int up, int l, int k, int dir, int sd, int run, bool via, int port) {
+        const long long key = spot(l, k, dir, sd); size_t i = find_(key);
+        if (table[i].first < 0) { table[i] = {key, (int)used}; best.resize((used + 1) * runs, 1e18f); if (++used * 2 > table.size()) { grow(); i = find_(key); } }
+        const int b = table[i].second; if (beaten(b, run, g, true)) return;
+        best[(size_t)b * runs + run - low] = g; st.push_back({g, up, b, l, k, (int8_t)dir, (int8_t)sd, (int8_t)run, via, port}); open.push({g + ahead_(l, k), (int)st.size() - 1}); };
+    for (size_t i = 0; i < start.size(); i++) if (in(start[i].k)) add(start[i].cost, -1, start[i].l, start[i].k, start[i].g, start[i].side, fixed ? most : z.bend - z.keep[start[i].g > 3], false, i);
+    vector<signed char> good0(start.size(), -1), good1(goal.size(), -1);
+    for (int popped = 0; !open.empty() && popped < most_; popped++) {
+        const int u = open.top().second; open.pop(); const St t = st[u]; if (best[(size_t)t.at * runs + t.run - low] < t.g || beaten(t.at, t.run, t.g, false)) continue;
+        const int d = t.dir > 3;
+        if (t.port >= 0) { auto &ok = good0[t.port]; if (ok < 0) ok = fan(start[t.port], 1); if (!ok) continue; }
+        if (t.via && !(spread(st[t.up].l, t.k, st[t.up].dir, st[t.up].side, -1) && spread(t.l, t.k, t.dir, t.side, 1))) continue;
+        if (fixed || t.run >= z.keep[d]) { auto e = ends.find(spot(t.l, t.k, t.dir, t.side)); if (e != ends.end()) { auto &ok = good1[e->second]; if (ok < 0) ok = fan(goal[e->second], -1);
+            if (ok) { way.clear(); for (int x = u; x >= 0; x = st[x].up) way.push_back({st[x].l, st[x].k, st[x].dir, st[x].side}); reverse(way.begin(), way.end()); return true; } } }
+        for (int g = 0; g < 8; g++) { const double c = (DX[g] * DX[t.dir] + DY[g] * DY[t.dir]) / hypot(DX[g], DY[g]) / hypot(DX[t.dir], DY[t.dir]); const bool turn = g != t.dir; if (turn && (c < 0.5 || t.run < z.bend)) continue;
+            const int k = t.k + DY[g] * W + DX[g]; if (!in(k) || !free_(t.l, k)) continue;
+            add(t.g + cost(t.l, k, g) + (turn ? 2 : 0), u, t.l, k, g, t.side, turn ? 1 : min(most, t.run + 1), false, -1); }
+        if (!z.canVia || t.run < z.flare[d] || (!barred.empty() && barred.count(t.k))) continue;
+        const int a = leftOf(t.k, t.dir, t.side * z.off[d]), b = leftOf(t.k, t.dir, -t.side * z.off[d]); if (!hopVia(a, b)) continue;
+        const float here = met(t.l, t.k, t.dir, t.side, -1); if (here < 0) continue;
+        const float cost = (float)(PVIAS * VIACOST) * (1 + (histV[a] + histV[b]) / 2) * (1 + (float)pres * (occV[cp][a] + occV[cn][b])) + here; const int run = min(0, z.bend - z.flare[d]);
+        for (int l = 0; l < L; l++) if (l != t.l && routable[l] && free_(l, t.k)) {       // on, or back below itself: that swaps the sides
+            const float on = met(l, t.k, t.dir, t.side, 1), under = met(l, t.k, t.dir, t.side, -1);
+            if (on >= 0) add(t.g + cost + on, u, l, t.k, t.dir, t.side, run, true, -1);
+            if (under >= 0) add(t.g + cost + under, u, l, t.k, BACKWARDS[t.dir], -t.side, run, true, -1); }
+    }
+    return false;
+}
+// The search looks at other copper only. Where the way found comes too close to a via of its own, that spot is out and it looks again.
+bool pairWay(const Pair &q, int id, const vector<Port> &start, const vector<Port> &goal, bool fixed, double pres, bool block, double greed, double around, int most, vector<array<int, 4>> &way) {
+    bool ok = false; barred.clear();
+    for (int go = 0; go < 8 && !ok; go++) {
+        if (!findWay(q, id, start, goal, fixed, pres, block, greed, around, most, way)) break;
+        vector<Trunk> two; split(q, way, two); ok = true;
+        for (auto &v : two) if (v.layer < 0) for (auto &t : two) { if (t.net == v.net) continue;
+            const double d = t.layer < 0 ? hypot(t.a.x - v.a.x, t.a.y - v.a.y) - t.w / 2 : dseg(t.a, t.b, v.a) - t.w / 2;
+            if (d > v.w / 2 + cls[q.fat].clr - 0.001) continue;
+            ok = false; int best = -1; double near_ = 1e9; for (size_t i = 1; i < way.size(); i++) if (way[i][0] != way[i - 1][0]) { const P c = at(way[i][1]); const double e = hypot(c.x - v.a.x, c.y - v.a.y); if (e < near_) near_ = e, best = way[i][1]; }
+            if (best >= 0) for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) barred.insert(best + y * W + x); } }
+    barred.clear(); return ok;
+}
+void routeLink(Net &n, double pres, bool fresh, bool block, double greed) {
+    if (n.link < 0) { n.paths.clear(); n.bad.clear(); n.missing = 0; return; }
+    if (fresh || any_of(n.bad.begin(), n.bad.end(), [](char b) { return b; })) n.paths.clear();
+    n.bad.clear(); n.missing = 0; if (!n.paths.empty()) return;
+    const Link &a = links[n.link]; const Pair &q = pairs[a.pair]; const vector<Port> s{a.s}, t{a.t};
+    greed = PGREED;
+    if (!pairWay(q, a.id, s, t, true, pres, block, greed, AROUND, 400000, n.way) && (!pres || !pairWay(q, a.id, s, t, true, pres, block, greed, 0, 400000, n.way))) { n.missing = 1; return; }
+    const Shape z(q); Path all; all.fat = true; for (auto &v : n.way) all.push_back(v[0] * N + v[1]);
+    n.paths.push_back(all);
+    for (size_t i = 1; i < n.way.size(); i++) { const auto &u = n.way[i - 1], &v = n.way[i]; if (u[0] == v[0]) continue;
+        for (int h = 0; h < 2; h++) { const int sg = h ? -1 : 1; Path p; p.cl = q.leg[h]; auto one = stub(z, u[1], u[2], sg * u[3], -1), two = stub(z, v[1], v[2], sg * v[3], 1);
+            for (size_t k = one.size(); k-- > 0;) p.push_back(u[0] * N + one[k]);
+            for (int k : two) p.push_back(v[0] * N + k);
+            n.paths.push_back(p); } }
+}
+// Two tracks out of one. Returns the length they run side by side.
+double split(const Pair &q, const vector<array<int, 4>> &v, vector<Trunk> &out) {
+    const Shape z(q); const Class &F = cls[q.fat]; const int n = v.size(); double len = 0;
+    for (int h = 0; h < 2; h++) { const int net = h ? q.n : q.p; int sg = (h ? -1 : 1) * v[0][3], l = v[0][0];
+        auto put = [&](int l, P a, P b) { if (hypot(a.x - b.x, a.y - b.y) > EPS) out.push_back({net, l, q.w, a, b, 0}); };
+        auto beside = [&](int k, int g, double along) { const P u = unit(g), m = at(k); return P{m.x + u.x * along - sg * z.s * u.y, m.y + u.y * along + sg * z.s * u.x}; };
+        auto foot = [&](int i, int way) { const int g = v[i][2], d = g > 3; return at(leftOf(v[i][1] - way * z.back[d] * (DY[g] * W + DX[g]), g, sg * z.node[d])); };
+        P from = beside(v[0][1], v[0][2], 0); put(l, foot(0, 1), from);
+        for (int i = 1; i < n; i++) { const auto &a = v[i - 1], &b = v[i];
+            if (a[0] != b[0]) { const int g = a[2], d = g > 3; const double f = z.off[d] * z.ul[d] - z.s; const P e = beside(b[1], g, -f), c = at(leftOf(b[1], g, sg * z.off[d]));
+                put(l, from, e); put(l, e, c); out.push_back({net, -1, F.vr * 2, c, c, F.drill});
+                l = b[0]; sg = (h ? -1 : 1) * b[3]; from = beside(b[1], b[2], f); put(l, c, from); continue; }
+            if (a[2] != b[2]) { const P u = unit(a[2]), w = unit(b[2]), m = at(a[1]); const double t = sg * z.s / (1 + u.x * w.x + u.y * w.y); const P e{m.x - t * (u.y + w.y), m.y + t * (u.x + w.x)}; put(l, from, e); from = e; }
+            if (!h) len += hypot(at(b[1]).x - at(a[1]).x, at(b[1]).y - at(a[1]).y); }
+        const P e = beside(v[n - 1][1], v[n - 1][2], 0); put(l, from, e); put(l, e, foot(n - 1, -1)); }
+    return len;
+}
+vector<array<int, 4>> portWay(const Port &t, int out, int cells) { vector<array<int, 4>> v; for (int i = 0; i <= cells; i++) v.push_back({t.l, t.k + out * i * (DY[t.g] * W + DX[t.g]), t.g, t.side}); if (out < 0) reverse(v.begin(), v.end()); return v; }
+
+// The end of a pair: the copper of its two nets to all others, but not in the way of the pair itself.
+void wallEnd(Item it) { const auto was = needed; needed = single; wall(it); needed = twin; it.net = links[it.tie].id; wall(it); needed = was; }
+// Finds the pairs of pins to be joined and fixes where the two nets of each come together and part again.
+struct Ends { P a, b; int mask, group; };       // a pin of the one and a pin of the other beside it
+// Ends of pairs, link * 2 + end, from which this net does not reach a pin.
+set<int> hanging(const Net &n) {
+    set<int> out; if (n.link != -1 || n.toPour) return out;
+    for (size_t i = 0; i < links.size(); i++) if (links[i].live && (pairs[links[i].pair].p == n.id || pairs[links[i].pair].n == n.id)) out.insert(i * 2), out.insert(i * 2 + 1);
+    if (out.empty()) return out;
+    map<int, int> up; auto top = [&](int k) { for (auto f = up.find(k); f != up.end() && f->second != k; f = up.find(k)) k = f->second; return k; };
+    for (auto &c : n.comps) for (int k : c) up[top(k)] = top(c[0]);
+    for (auto &q : n.paths) for (int k : q) up[top(k)] = top(q[0]);
+    set<int> pins; for (auto &c : n.comps) if (c.size() > 1 || !feet.count(c[0])) pins.insert(top(c[0]));
+    for (auto &c : n.comps) for (int k : c) if (auto f = feet.find(k); f != feet.end() && pins.count(top(k))) out.erase(f->second);
+    return out;
+}
+// The middle of a pair, from just inside its two ends.
+Net middle(int i) {
+    const Link &a = links[i]; const Shape z(pairs[a.pair]); Net n; n.id = a.id; n.c = pairs[a.pair].fat; n.link = i;
+    n.comps = {{a.s.l * N + a.s.k}, {a.t.l * N + a.t.k}}; return n;
+}
+// The same with nothing but the pair on the board: do its two nets get out of each other's way?
+set<int> clash(Search &S, const vector<Net> &nets, int i) {
+    const Link &a = links[i]; Net m = middle(i); route(S, m, 0, true); if (m.missing) return {i * 2, i * 2 + 1};
+    stamp(m, 1);
+    set<int> least; const int one[2] = {pairs[a.pair].p, pairs[a.pair].n};
+    for (int h = 0; h < 2; h++) { Net x, y; for (auto &n : nets) if (n.link == -1 && !n.toPour) { if (n.id == one[h]) x = n; if (n.id == one[!h]) y = n; }
+        route(S, x, 0, true, true); stamp(x, 1); route(S, y, 0, true, true); stamp(x, -1);
+        auto v = hanging(x); v.merge(hanging(y)); if (!h || v.size() < least.size()) least = v;
+        if (least.empty()) break; }
+    stamp(m, -1); return least;
+}
+struct Job { int pair; vector<Ends> a, b; double far; vector<Port> not_[2]; }; vector<Job> jobs;      // not_: tried there, and the two nets were in each other's way
+bool pairJobs() {
+    if (pairs.empty() || joinMode) return false;
+    for (size_t i = 0; i < pairs.size(); i++) { const Pair &q = pairs[i]; if (!Shape(q).fits()) continue; vector<P> pin[2]; vector<int> mask[2]; bool begun = false;
+        for (auto &it : items) if (it.clr >= 0 && (it.net == q.p || it.net == q.n)) { const int h = it.net == q.n; begun |= (it.kind == SEG || it.kind == VIA) && it.end == -1; if (!it.pad) continue;
+            const P m = axis(it).mid; bool had = false; for (size_t k = 0; k < pin[h].size(); k++) if (hypot(pin[h][k].x - m.x, pin[h][k].y - m.y) < 0.01) had = true, mask[h][k] |= it.mask;
+            if (!had) pin[h].push_back(m), mask[h].push_back(it.mask); }
+        if (begun) continue;                    // laid by hand, at least in part
+        vector<Ends> e; set<pair<int, int>> done;
+        for (int h = 0; h < 2; h++) for (size_t j = 0; j < pin[h].size(); j++) { double best = 3; int o = -1; for (size_t k = 0; k < pin[!h].size(); k++) { const double d = hypot(pin[h][j].x - pin[!h][k].x, pin[h][j].y - pin[!h][k].y); if (d < best && mask[h][j] & mask[!h][k]) best = d, o = k; }
+            if (o >= 0 && done.insert(h ? pair<int, int>{o, j} : pair<int, int>{j, o}).second) { const int a = h ? o : j, b = h ? j : o; e.push_back({pin[0][a], pin[1][b], mask[0][a] & mask[1][b], (int)e.size()}); } }
+        auto away = [](const Ends &a, const Ends &b) { return hypot(a.a.x + a.b.x - b.a.x - b.b.x, a.a.y + a.b.y - b.a.y - b.b.y) / 2; };
+        for (size_t a = 0; a < e.size(); a++) for (size_t b = 0; b < a; b++) if (away(e[a], e[b]) < 3 && e[a].group != e[b].group) { const int x = e[a].group, y = e[b].group; for (auto &t : e) if (t.group == x) t.group = y; }
+        map<int, vector<Ends>> g; for (auto &t : e) g[t.group].push_back(t);
+        vector<vector<Ends>> v; for (auto &t : g) v.push_back(t.second);
+        vector<char> in(v.size(), 0); if (!v.empty()) in[0] = 1;      // the shortest tree
+        for (size_t k = 1; k < v.size(); k++) { double best = 1e9; int x = -1, y = -1; for (size_t a = 0; a < v.size(); a++) for (size_t b = 0; b < v.size(); b++) if (in[a] && !in[b]) for (auto &s : v[a]) for (auto &t : v[b]) if (away(s, t) < best) best = away(s, t), x = a, y = b;
+            in[y] = 1; if (best > 3) jobs.push_back({(int)i, v[x], v[y], best, {}}); } }
+    if (jobs.empty()) return false;
+    vector<char> was = needed; fill(needed.begin(), needed.end(), 0); for (auto &j : jobs) needed[pairs[j.pair].fat] = 1;
+    vector<char> fat = needed; auto &occ = shared.occ, &occV = shared.occV;
+    for (int m = FAT; m < NC; m++) if (fat[m]) { hardV[m].assign(N, 0); occV[m].assign(N, 0); for (int l = 0; l < L; l++) hard[m * L + l].assign(N, 0), occ[m * L + l].assign(N, 0); }
+    const double near0 = reach, near1 = edgeReach; measure(FAT, NC); drawItems(); drawEdge(); reach = max(reach, near0); edgeReach = max(edgeReach, near1);
+    stable_sort(jobs.begin(), jobs.end(), [](const Job &a, const Job &b) { return a.far < b.far; });
+    fixed_.more(); clean = hard; cleanV = hardV; single = was; twin = fat;
+    for (int m = FAT; m < NC; m++) needed[m] = fat[m];
+    for (int m = 0; m < FAT; m++) needed[m] = was[m];
+    return true;
+}
+// Lays them all, each by itself, and fixes where it begins and ends.
+bool layPairs(double secs) {
+    const auto t0 = chrono::steady_clock::now(); auto late = [&] { return chrono::duration<double>(chrono::steady_clock::now() - t0).count() > secs; };
+    int lost = 0; const auto both = needed; needed = twin;
+    for (auto &j : jobs) { const Pair &q = pairs[j.pair]; const Class &F = cls[q.fat]; const Shape z(q); const int rim = max({z.off[0], z.off[1], z.node[0], z.node[1]}) + max(z.back[0], z.back[1]) + 2;
+        auto ports = [&](const vector<Ends> &v, int out) { vector<Port> r;
+            for (auto &e : v) { const P m{(e.a.x + e.b.x) / 2, (e.a.y + e.b.y) / 2}; const double ab = hypot(e.a.x - e.b.x, e.a.y - e.b.y), R = min(4.0, ab + F.hw + 1.5); if (ab < EPS) continue;
+                const int cx = lround((m.x - X0) / G), cy = lround((m.y - Y0) / G), n = (int)ceil(R / G);
+                for (int y = max(rim, cy - n); y <= min(H - 1 - rim, cy + n); y++) for (int x = max(rim, cx - n); x <= min(W - 1 - rim, cx + n); x++) { const int k = y * W + x; const P c = at(k); const double d = hypot(c.x - m.x, c.y - m.y); if (d > R) continue;
+                    for (int g = 0; g < 8; g++) { const P u = unit(g); const double vx = (e.a.x - e.b.x) / ab, vy = (e.a.y - e.b.y) / ab;
+                        if (fabs(u.x * vx + u.y * vy) > 0.4 || out * ((c.x - m.x) * u.x + (c.y - m.y) * u.y) < 0.9 * d) continue;
+                        for (int l = 0; l < L; l++) if (e.mask >> l & 1 && routable[l] && !hard[q.fat * L + l][k]) r.push_back({l, k, g, u.x * vy - u.y * vx > 0 ? 1 : -1, (float)(1.5 * d / G), e.a, e.b, false}); } } }
+            for (auto &t : r) for (auto &o : j.not_[out < 0]) if (o.l == t.l && hypot(o.k % W - t.k % W, o.k / W - t.k / W) * G < 0.5) t.cost += (float)(2 * VIACOST);
+            if (out < 0) for (size_t i = 0, n = r.size(); i < n; i++) { r.push_back(r[i]); r.back().side *= -1; r.back().swap = true; r.back().cost += (float)(HOP * VIACOST); }
+            return r; };
+        const auto a = ports(j.a, 1), b = ports(j.b, -1); vector<array<int, 4>> way; const int id = 1000000 + links.size();
+        if (late() || a.empty() || b.empty() || !pairWay(q, id, a, b, false, 0, false, PGREED, 0, 600000, way)) { lost++; continue; }
+        const int n = way.size(), k0 = z.keep[way[0][2] > 3], k1 = z.keep[way[n - 1][2] > 3]; if (n < k0 + k1 + 3) { lost++; continue; }
+        auto port = [&](const array<int, 4> &v) { return Port{v[0], v[1], v[2], v[3], 0, {}, {}, false}; };
+        links.push_back({j.pair, id, port(way[0]), port(way[n - 1]), (int)(&j - &jobs[0])});
+        for (int e = 0; e < 2; e++) { const Port &t = e ? links.back().t : links.back().s; const int out = e ? -1 : 1, keep = e ? k1 : k0, d = t.g > 3; vector<Trunk> v; split(q, portWay(t, out, keep), v);
+            for (auto &s : v) { const int sg = (s.net == q.n ? -1 : 1) * t.side, end = leftOf(t.k - out * z.back[d] * (DY[t.g] * W + DX[t.g]), t.g, sg * z.node[d]); const P f = at(end);
+                const bool foot = hypot(s.a.x - f.x, s.a.y - f.y) < EPS || hypot(s.b.x - f.x, s.b.y - f.y) < EPS;
+                if (!foot && hypot(s.a.x - s.b.x, s.a.y - s.b.y) < keep * z.ul[d] - EPS) continue;      // the foot of the far end, where there is none
+                Item it; it.kind = SEG; it.net = s.net; it.mask = 1 << t.l; it.r = q.w / 2; it.clr = 0; it.pad = false; it.trunk = true; it.tie = links.size() - 1; it.p = {s.a, s.b}; it.end = foot ? t.l * N + end : -2;
+                if (foot) { const P o = hypot(s.a.x - f.x, s.a.y - f.y) < EPS ? s.b : s.a; const double m = hypot(o.x - f.x, o.y - f.y); for (int g = 0; g < 8; g++) if (((o.x - f.x) * DX[g] + (o.y - f.y) * DY[g]) / m / hypot(DX[g], DY[g]) > 0.92) it.back |= 1 << g; }
+                if (foot) feet[it.end] = it.tie * 2 + e;
+                bounds(it); items.push_back(it); wallEnd(it); } }
+        fixed_.more(); }
+    needed = both;
+    printf("PAIRS %d %d\n", (int)jobs.size() - lost, (int)jobs.size());
+    return !links.empty();
+}
+
 // Group each net's copper into pieces that already touch, and list what is left to join.
 vector<Net> collect() {
     vector<Net> nets; laid.assign(L, {}); inPour.clear();
@@ -779,7 +1094,7 @@ vector<Net> collect() {
         int nc = netCls[id];
         map<int, Piece> g;
         for (size_t i = 0; i < ix.size(); i++) {
-            Item &it = items[ix[i]]; Piece &pc = g[root(i)]; pc.layers |= it.mask; if (it.pad) pc.pads++;
+            Item &it = items[ix[i]]; Piece &pc = g[root(i)]; pc.layers |= it.mask; if (it.pad || it.trunk) pc.pads++;
             auto add = [&](int c) { for (int l = 0; l < L; l++) if (it.mask >> l & 1 && routable[l]) pc.nodes.push_back(l * N + c); };
             if (it.kind == FILL) {              // of a large one every third point will do to aim at
                 pc.fill = true; size_t all = 0; raster(it.p, [&](int) { all++; });
@@ -890,7 +1205,7 @@ vector<pair<int, int>> stitch(vector<Net> &nets, int &lone, int &bare) {
     auto clear = [&](P q) { for (auto *o : line) if (dseg(o->p[0], o->p[1], q) < o->r * 3 + C.vr - EPS) return false; return true; };
     vector<int> has, want; vector<double> far;
     for (auto &it : items) if (it.net == id && it.clr >= 0 && (it.kind == VIA || (it.pad && __builtin_popcount(it.mask) > 1))) has.push_back(max(0, min(H - 1, (int)lround(((it.lo.y + it.hi.y) / 2 - Y0) / G))) * W + max(0, min(W - 1, (int)lround(((it.lo.x + it.hi.x) / 2 - X0) / G))));
-    for (auto &n : nets) for (auto &p : n.paths) for (size_t i = 0; i + 1 < p.size(); i++) if (p[i] / N != p[i + 1] / N) { if (n.id == id) has.push_back(p[i] % N); else want.push_back(p[i] % N), far.push_back(reach[n.c]); }
+    for (auto &n : nets) for (auto &p : n.paths) for (size_t i = 0; i + 1 < p.size() && !p.fat; i++) if (p[i] / N != p[i + 1] / N) { if (n.id == id) has.push_back(p[i] % N); else want.push_back(p[i] % N), far.push_back(reach[p.cl >= 0 ? p.cl : n.c]); }
     auto away = [&](int a, int b) { return hypot(a % W - b % W, a / W - b / W); };
     vector<char> ok(want.size(), 0);
     auto serve = [&](int k) { for (size_t i = 0; i < want.size(); i++) if (away(want[i], k) <= far[i]) ok[i] = 1; };
@@ -944,12 +1259,24 @@ int main(int argc, char **argv) {
         auto need = [&](int c) { needed[c] = 1; if (cls[c].alt >= 0) needed[cls[c].alt] = 1; };
         for (auto &n : few) need(n.c);
         for (auto &q : pour) if (netCls.count(q.first)) need(netCls[q.first]);
+        for (auto &q : pairs) need(q.leg[0]), need(q.leg[1]);
         for (auto &q : necks) if (netCls.count(q.first)) need(netCls[q.first]); }
     walls(); auto &occ = shared.occ, &occV = shared.occV; auto &hist = shared.hist; auto &histV = shared.histV; auto &kin = shared.kin;
     vector<Net> nets = collect();
     { Search s; if (addLeads(s, nets)) nets = collect(); }
+    if (!look && pairJobs()) { vector<Net> v; const auto bare = items; const auto by = fixed_; Search s;
+        for (int go = 0; go < 6; go++) {        // where the two block each other at an end, try another spot
+            if (go) items = bare, fixed_ = by, hard = clean, hardV = cleanV, links.clear(), feet.clear();
+            layPairs(max(2.0, min(limit * 0.1, 30.0))); nets = collect(); int again = 0;
+            const auto as = links;              // from here on the ends are those of the middle
+            for (auto &a : links) { const Shape z(pairs[a.pair]); a.s.k += z.keep[a.s.g > 3] * (DY[a.s.g] * W + DX[a.s.g]); a.t.k -= z.keep[a.t.g > 3] * (DY[a.t.g] * W + DX[a.t.g]); }
+            for (size_t i = 0; i < links.size(); i++) for (int e : clash(s, nets, i)) if (e / 2 == (int)i) jobs[as[i].job].not_[e % 2].push_back(e % 2 ? as[i].t : as[i].s), again++;
+            printf("AGAIN %d\n", again); if (!again) break; }
+        if (links.empty()) clean = {}, cleanV = {};
+        for (size_t i = 0; i < links.size(); i++) v.push_back(middle(i));
+        nets.insert(nets.begin(), v.begin(), v.end()); }
     for (auto &q : pour) { auto &k = kin[q.first]; k.assign(NC * L + NC, {}); for (int m = 0; m < NC; m++) if (needed[m]) { k[NC * L + m].assign(N, 0); for (int l = 0; l < L; l++) k[m * L + l].assign(N, 0); } }
-    int joins = 0; for (auto &n : nets) joins += n.toPour ? 1 : (int)n.comps.size() - 1;
+    int joins = 0; for (auto &n : nets) if (n.link == -1) joins += n.toPour ? 1 : (int)n.comps.size() - 1;
     printf("START %d %d\n", (int)nets.size(), joins); fflush(stdout);
     auto t0 = chrono::steady_clock::now();
     auto el = [&] { return chrono::duration<double>(chrono::steady_clock::now() - t0).count(); };
@@ -958,11 +1285,11 @@ int main(int argc, char **argv) {
     struct Box { P lo{1e9, 1e9}, hi{-1e9, -1e9}; }; vector<Box> box;
     auto enlist = [&] { for (size_t i = box.size(); i < nets.size(); i++) { box.emplace_back(); if (thin.count(nets[i].id) && cls[nets[i].c].alt >= 0) nets[i].neck = true; for (auto &c : nets[i].comps) for (int k : c) { P q = at(k % N); Box &b = box[i]; b.lo = {min(b.lo.x, q.x - 1), min(b.lo.y, q.y - 1)}; b.hi = {max(b.hi.x, q.x + 1), max(b.hi.y, q.y + 1)}; } } };
     enlist();
-    const char *tv = getenv("PATHFINDER_THREADS"); const int threads = max(1, min(8, tv ? atoi(tv) : (int)thread::hardware_concurrency())); vector<Search> search(threads);
+    const int threads = cores(); vector<Search> search(threads);
     vector<set<int>> sealed(nets.size()); map<int, set<int>> shutPins;
     {   // Pins that cannot get out: a narrower track for the net if that helps, else leave them be.
         atomic<int> next{0};
-        auto work = [&](int t) { for (int k; (k = next++) < (int)nets.size();) { Net &n = nets[k]; if (n.toPour) continue;
+        auto work = [&](int t) { for (int k; (k = next++) < (int)nets.size();) { Net &n = nets[k]; if (n.toPour || n.link != -1) continue;
             auto shut = [&](int cl) { vector<int> v; for (size_t i = 0; i < n.comps.size(); i++) if (shutIn(search[t], n, cl, i)) v.push_back(i); return v; };
             vector<int> v = shut(n.c); int alt = cls[n.c].alt;
             if (!v.empty() && alt >= 0) { auto w = shut(alt); if (w.size() < v.size()) n.neck = true, v = w; }
@@ -979,7 +1306,18 @@ int main(int argc, char **argv) {
         P m = axis(it).mid; int c = (int)lround((m.y - Y0) / G) * W + (int)lround((m.x - X0) / G);
         for (int l = 0; l < L; l++) if (it.mask >> l & 1 && shutPins[it.net].count(l * N + c)) { o << "SHUT " << it.net << " " << m.x << " " << m.y << "\n"; break; } } };
     if (look) { ofstream o(argv[2]); o << fixed << setprecision(6); for (auto &n : nets) if (!n.missing) shutPins.erase(n.id); tell(o); return 0; }
-    int round = 0;
+    auto let_go = [&](const set<int> &loose) {
+        set<int> two; for (int i : loose) { links[i].live = false; for (auto f = feet.begin(); f != feet.end();) f = f->second / 2 == i ? feet.erase(f) : next(f); two.insert(pairs[links[i].pair].p); two.insert(pairs[links[i].pair].n); for (auto &it : items) if (it.tie == i) it.tie = -1, it.trunk = false, it.clr = -1, it.net = 0; }
+        hard = clean; hardV = cleanV; for (size_t i = 0; i < items.size(); i++) if (items[i].tie >= 0) wallEnd(items[i]);
+        auto anew = collect();
+        for (auto &n : nets) { if (n.link >= 0 && loose.count(n.link)) { stamp(n, -1); n.link = -2; n.paths.clear(); n.missing = n.lost = 0; }
+            else if (two.count(n.id) && !n.toPour) { stamp(n, -1); n.paths.clear(); n.bad.clear(); n.lost = 0; n.moved = true; for (auto &m : anew) if (m.id == n.id) n.comps = m.comps; route(search[0], n, 0, true, true); stamp(n, 1); } }
+    };
+    if (!links.empty()) {                       // those that the ends of others have shut in
+        set<int> loose; for (auto &n : nets) if (n.link >= 0) { if (!clash(search[0], nets, n.link).empty()) loose.insert(n.link); }
+        if (!loose.empty()) let_go(loose);
+        printf("SHUT PAIRS %d\n", (int)loose.size()); }
+    int round = 0; bool calm = false; double local = 0, short_ = 0;     // calm: in no hurry; local: only a part of the board is argued out again, until then
     auto negotiate = [&](double pres, vector<char> redo) {
     long long bestScore = -1; int since = 0, patience = (int)KICK; vector<Net> best = nets;      // since: round of the last improvement
     const double t0 = el(); double better = t0; long long goal_ = -1; int stood = 0;
@@ -1015,8 +1353,9 @@ int main(int argc, char **argv) {
         if (goal_ < 0 || score < goal_ * GAIN) goal_ = score, better = el(), stood = it;      // when it was last clearly better
         printf("ROUND %d %d %d %.1f\n", round, cn, miss, el()); fflush(stdout);
         if (!cn || cut || stop()) break;
-        if (!joinMode && (el() > limit * SHARE || (it - stood >= ROUNDS && el() - better > max(WAIT, (el() - t0) * WPART)))) break;     // no better for half the time: leave the rest to finish()
-        pres = min(pres * PGROW, PMAX);
+        if (joinMode && it - stood >= 100 && el() - better > max(1.5, (el() - t0) * 0.5)) break;
+        if (!joinMode && (el() > (local ? local : limit * SHARE) || (it - stood >= (calm ? CROUNDS : ROUNDS) && el() - better > max(local ? 1 : WAIT, (el() - t0) * (!calm ? WPART : goal_ < 6000000 ? CPART / 2 : CPART))))) break;     // no better for half the time: leave the rest to finish()
+        pres = min(pres * (calm ? CGROW : PGROW), PMAX);
         if (it - since >= patience) {                 // the same few nets going round in circles: move their neighbours too
             since = it; pres = 1; patience *= 2;
             vector<P> hot; for (auto &n : nets) for (size_t j = 0; j < n.bad.size(); j++) if (n.bad[j]) for (size_t k = 0; k < n.paths[j].size(); k++) { int v = n.paths[j][k]; if (occ[clsAt(n, n.paths[j], k) * L + v / N][v % N] > 1) hot.push_back(at(v % N)); }
@@ -1032,20 +1371,25 @@ int main(int argc, char **argv) {
     auto settle = [&] {
     fresh(); hist = bias; fill(histV.begin(), histV.end(), 0);
     for (auto &n : nets) stamp(n, 1);
+    vector<Box> reach_(nets.size());            // where the tracks really are
+    for (size_t i = 0; i < nets.size(); i++) for (auto &p : nets[i].paths) for (int k : p) { const P q = at(k % N); Box &b = reach_[i]; b.lo = {min(b.lo.x, q.x), min(b.lo.y, q.y)}; b.hi = {max(b.hi.x, q.x), max(b.hi.y, q.y)}; }
     // Nets still in each other's way: lift the worst until the rest are clear, then fit what goes round.
-    vector<int> lifted;
-    for (;;) { int w = -1, wc = 0; for (size_t i = 0; i < nets.size(); i++) { if (nets[i].paths.empty()) continue; int c = conflicts(nets[i], false, 1); if (c && nets[i].extra) c += 1000000; if (c > wc) wc = c, w = i; }
+    vector<int> lifted, clash_(nets.size(), -1);
+    const double wide = max(2.0, 2 * reach); auto meet = [&](size_t a, size_t b) { return (reach_[a].lo.x < reach_[b].hi.x + wide && reach_[b].lo.x < reach_[a].hi.x + wide && reach_[a].lo.y < reach_[b].hi.y + wide && reach_[b].lo.y < reach_[a].hi.y + wide); };
+    for (;;) { int w = -1, wc = 0; for (size_t i = 0; i < nets.size(); i++) { if (nets[i].paths.empty()) continue; int &c = clash_[i]; if (c < 0) { c = conflicts(nets[i], false, 1); if (c && nets[i].extra) c += 1000000; } if (c > wc) wc = c, w = i; }
         if (w < 0) break;
+        for (size_t i = 0; i < nets.size(); i++) if (meet(i, w)) clash_[i] = -1;      // only those near it can have changed
         stamp(nets[w], -1); nets[w].paths.clear(); lifted.push_back(w); }
     const double t2 = el();
     stable_partition(lifted.begin(), lifted.end(), [&](int i) { return !nets[i].extra; });
     for (int w : lifted) { if (el() - t2 > 5 + min(limit, 120.0) * 0.1) { nets[w].missing = max<int>(1, nets[w].comps.size() - 1); continue; } route(search[0], nets[w], 0, true, true); stamp(nets[w], 1); }
+    if (local) return;                          // more tries to come
     printf("TIDY\n"); fflush(stdout);
     // With the fight over, take each net up once more and lay it as short as it goes among the others.
     // The first round keeps close to where they are: quick, so that all get a turn even where a wider look takes long.
     double t1 = el();
-    auto &lane = search[0].lane; const int side = (int)ceil(LANE / G);
     auto close = [&](size_t a, size_t b) { return a < box.size() && b < box.size() && box[a].lo.x < box[b].hi.x + 2 && box[b].lo.x < box[a].hi.x + 2 && box[a].lo.y < box[b].hi.y + 2 && box[b].lo.y < box[a].hi.y + 2; };
+    auto &lane = search[0].lane; const int side = (int)ceil(LANE / G);
     vector<char> was(nets.size(), 1), now;
     for (int k = 0; k < 4; k++, was = now) { now.assign(nets.size(), 0); for (auto &n : nets) {
         if (el() - t1 > 3 + min(limit, 120.0) * 0.1 || asked()) break;
@@ -1062,6 +1406,7 @@ int main(int argc, char **argv) {
     };
     // The last few: push one through, lift only what it crosses, put that back another way. Keep the change if the board is no worse.
     // Every thread tries on a copy of its own. The first to join one more hands its board to the others.
+    auto pairsLeft = [&] { return any_of(nets.begin(), nets.end(), [](const Net &n) { return n.link >= 0; }); };
     auto finish = [&](double until) {
         bool extras = false; for (auto &n : nets) extras |= n.extra;
         const int slack = extras ? 1 : 10;
@@ -1074,7 +1419,7 @@ int main(int argc, char **argv) {
         const double each = (double)N * (std::count(needed.begin(), needed.end(), 1) * (L + 1.0) * (1 + kin.size()) + 4 * L + 4);      // bytes in a copy of the maps
         const int hands = max(1, min(threads, (int)(1.2e9 / each)));
         for (auto &n : nets) if (n.missing > n.lost && cls[n.c].alt >= 0) n.neck = true;       // better narrow in places than open
-        const double last = until; auto wait = [&] { return min(last, el() + (extras ? max(12.0, el() * 0.15) : max(FWAIT, el() * 0.25))); };      // only while it gets anywhere
+        const double last = until; auto wait = [&] { return min(last, el() + (local ? short_ : extras ? max(12.0, el() * 0.15) : max(pairsLeft() || !(calm || joinMode) ? min(FWAIT, 8.0) : FWAIT, el() * 0.25))); };      // only while it gets anywhere
         until = wait();
         for (unsigned go = 0; !open(nets).empty() && el() < until && !asked(); go++) {
             vector<Maps> maps(hands); vector<vector<Net>> board(hands); vector<int> got(hands, left); atomic<int> winner{-1};
@@ -1123,29 +1468,96 @@ int main(int argc, char **argv) {
     negotiate(PRES0, vector<char>(nets.size(), 1));
     settle();
     if (!joinMode) finish(more_room ? min(limit, el() + max(3.0, el() * 0.25)) : limit);
+    // Still some open, and time left: take up what lies round one or two of them and argue that out afresh. As good as before
+    // will do as well: many small steps get out of a corner that no single one does.
+    auto stir = [&](double secs, double patience) {
+        auto open = [&] { int k = 0; for (auto &n : nets) if (!n.extra) k += n.missing - n.lost; return k; };
+        mt19937 rnd((unsigned)SEED * 77); int had = open(); const int first = had; if (!had || joinMode) return;
+        const double end = min(limit, el() + secs); double better = el(); int idle = 0;
+        for (int go = 0; had && el() < end && !stop() && (idle < TRIES || el() - better < max(SWAIT, el() * 0.25)); go++, idle++) {
+            const auto old = nets; vector<char> redo(nets.size(), 0); vector<vector<uint8_t>> hot(L, vector<uint8_t>(N, 0)); const int R = (int)(1.0 * (1 + go % 3) / G);
+            vector<char> now_(nets.size(), 0); { vector<int> v; for (size_t i = 0; i < nets.size(); i++) if (nets[i].missing > nets[i].lost) v.push_back(i); shuffle(v.begin(), v.end(), rnd); for (size_t i = 0; i < v.size() && (go % 2 == 0 || i < 2); i++) now_[v[i]] = 1; }
+            for (size_t i = 0; i < nets.size(); i++) if (now_[i]) { redo[i] = 1; Net m = nets[i]; stamp(nets[i], -1); route(search[0], m, 0.3 * (1 << rnd() % 4), false); stamp(nets[i], 1);
+                for (auto &p : m.paths) for (size_t k = 0; k < p.size(); k += max(1, R / 2)) { const int x = p[k] % N % W, y = p[k] % N / W; for (int v = max(0, y - R); v <= min(H - 1, y + R); v++) fill(&hot[p[k] / N][v * W + max(0, x - R)], &hot[p[k] / N][v * W + min(W - 1, x + R)] + 1, 1); } }
+            for (size_t i = 0; i < nets.size(); i++) for (auto &p : nets[i].paths) for (size_t k = 0; k < p.size() && !redo[i]; k++) redo[i] = hot[p[k] / N][p[k] % N];
+            const int many = count(redo.begin(), redo.end(), 1);
+            for (int l = 0; l < L; l++) for (int y = 0; y < H; y += 8) for (int x = 0; x < W; x += 8) { const float f = rnd() % 100 / 250.f; for (int v = y; v < min(H, y + 8); v++) for (int u = x; u < min(W, x + 8); u++) hist[l][v * W + u] = bias[l][v * W + u] + f; }
+            for (size_t i = 0; i < nets.size(); i++) if (redo[i]) { stamp(nets[i], -1); nets[i].paths.clear(); nets[i].bad.clear(); nets[i].fights = 0; nets[i].moved = true; nets[i].missing = nets[i].lost; }
+            local = end; short_ = patience; negotiate(PRES0, redo); settle(); finish(end); local = 0;
+            const int now = open(); if (now < had) printf("STIR %d %d %d %.1f\n", many, had, now, el()); fflush(stdout);
+            if (now > had) { nets = old; fresh(); for (auto &n : nets) stamp(n, 1); } else { if (now < had) better = el(), idle = -1; had = now; } }
+        if (had < first) settle();
+    };
+    if (!links.empty()) stir(max(5.0, el() * 0.5), LWAIT);
+    // A pair that costs a connection is not worth it: its two nets go one by one then.
+    for (int go = 0; go < 4 && !joinMode && !links.empty() && !stop(); go++) {
+        set<int> open; for (auto &n : nets) if (n.missing > n.lost) open.insert(n.id);
+        set<int> loose; for (auto &n : nets) if (n.link >= 0 && (n.missing || open.count(pairs[links[n.link].pair].p) || open.count(pairs[links[n.link].pair].n))) loose.insert(n.link);
+        for (auto &n : nets) for (int e : hanging(n)) loose.insert(e / 2);
+        vector<int> stands;                     // the pairs that nets still open would have to cross
+        for (auto &n : nets) if (n.link == -1 && !n.extra && n.missing > n.lost) { Net m = n; stamp(n, -1); route(search[0], m, 2, false); vector<set<int>> on(L); for (auto &p : m.paths) for (int v : p) on[v / N].insert(v % N);
+            stamp(n, 1); const double r = cls[n.c].hw + cls[n.c].clr;
+            for (auto &a : nets) if (a.link >= 0 && !loose.count(a.link)) { const Pair &q = pairs[links[a.link].pair]; const int R = (int)ceil((r + cls[q.fat].hw) / G); bool hit = false;
+                for (auto &p : a.paths) for (size_t i = 0; i < p.size() && !hit; i += 2) { const int l = p[i] / N, k = p[i] % N; if (on[l].empty()) continue;
+                    for (int y = -R; y <= R && !hit; y++) { auto t = on[l].lower_bound(k + y * W - R); hit = t != on[l].end() && *t <= k + y * W + R; } }
+                if (hit) stands.push_back(a.link); } }
+        loose.insert(stands.begin(), stands.end());
+        if (loose.empty() && any_of(nets.begin(), nets.end(), [](const Net &n) { return !n.extra && n.missing > n.lost; })) for (auto &n : nets) if (n.link >= 0) loose.insert(n.link);
+        if (loose.empty()) break;
+        let_go(loose);
+        printf("LOOSE %d\n", (int)loose.size()); fflush(stdout);
+        finish(limit);
+        if (!pairsLeft() && !stop() && any_of(nets.begin(), nets.end(), [](const Net &n) { return n.missing > n.lost; })) { fresh(); hist = bias; negotiate(PRES0, vector<char>(nets.size(), 1)); settle(); finish(limit); } }
+    // Still some open: from the start again, in no hurry. A crowded board may go most of the time without getting anywhere and then come right.
+    if (auto open = [&] { int k = 0; for (auto &n : nets) k += n.missing - n.lost; return k; }; !joinMode && open() && !stop()) {
+        const auto old = nets; const int had = open(); printf("CALM %d %.1f\n", had, el()); fflush(stdout);
+        for (auto &n : nets) { n.paths.clear(); n.bad.clear(); n.fights = 0; n.missing = n.lost; n.moved = true; }
+        fresh(); hist = bias; fill(histV.begin(), histV.end(), 0); round = 0; calm = true;
+        negotiate(PRES0, vector<char>(nets.size(), 1)); settle(); finish(limit);
+        if (open() > had) { nets = old; fresh(); for (auto &n : nets) stamp(n, 1); } }
+    calm = true;
+    clean = {}, cleanV = {};
     auto lacking = [&] { int k = 0; for (auto &n : nets) k += n.missing; return k; };
     if (int k = more_room && !stop() ? lacking() : 0) {     // argue it out again with the extra room
         printf("SPARE %d\n", k); auto old = nets; open_up(true); fresh(); for (auto &n : nets) stamp(n, 1);
         negotiate(PRES0, vector<char>(nets.size(), 1)); settle();
         if (lacking() > k) { nets = old; fresh(); for (auto &n : nets) stamp(n, 1); }
         finish(limit); }
+    stir((limit - el()) / (pour.empty() ? 1 : 2), SPATIENCE);       // the pours need some of the time too
     auto gaps = [](const vector<Net> &v) { int k = 0; for (auto &n : v) k += n.comps.size() - 1; return k; };
     auto more = pourGaps(nets); int open = gaps(more);
-    for (int k = 0, same = 0; k < 12 && open && !stop(); k++) {        // join up what the tracks have cut off, while they can still give way
-        printf("POUR %d\n", open);
-        auto old = nets; size_t had = nets.size();
+    auto signals = [](const vector<Net> &v) { int k = 0; for (auto &n : v) if (!n.extra) k += n.missing; return k; };
+    // Join up what the tracks have cut off, while they can still give way: all at once, then those that are left one by one. A track that
+    // gives way may slip round the end of the new piece and cut it off again, so each time round they have to reach further into the rest.
+    mt19937 dice((unsigned)SEED * 7);
+    auto join = [&](const vector<Net> &v, bool level = false) {
+        const auto old = nets; const size_t had = nets.size(); const int was = signals(nets);
         for (auto &n : nets) if (n.extra) n.lost = n.missing;       // counted afresh in `more`
-        for (auto &n : more) nets.push_back(n);
+        nets.insert(nets.end(), v.begin(), v.end());
         for (size_t i = had; i < nets.size(); i++) route(search[0], nets[i], 0, true, true), stamp(nets[i], 1);
         finish(limit);
-        auto signals = [](const vector<Net> &v) { int k = 0; for (auto &n : v) if (!n.extra) k += n.missing; return k; };
-        more = pourGaps(nets); int left = gaps(more);
-        if (signals(nets) > signals(old) || left > open || (left == open && ++same > 3)) { nets = old; fresh(); for (auto &n : nets) stamp(n, 1); break; }
-        open = left;
-    }
+        auto now = pourGaps(nets); const int left = gaps(now);
+        if (signals(nets) <= was && left < open + level) { open = left; more = now; return true; }
+        nets = old; fresh(); for (auto &n : nets) stamp(n, 1);
+        return false; };
+    if (open) printf("POUR %d\n", open), fflush(stdout);
+    const size_t uncut = nets.size(); short_ = 2 * LWAIT; local = limit;
+    while (open && !stop() && join(more)) printf("POUR %d\n", open), fflush(stdout);
+    const double t3 = el(), t4 = min(limit, t3 + max(3.0, t3)); short_ = PWAIT; local = t4; int tries = 0;
+    auto reachOut = [&](int k, double far, bool level) {      // the k-th piece, to somewhere at least that far off
+        Net one; for (auto &n : more) if (one.comps.empty()) { if (k < (int)n.comps.size() - 1) { one = n; one.comps = {n.comps[k], n.comps.back()}; } k -= n.comps.size() - 1; }
+        P lo{1e9, 1e9}, hi{-1e9, -1e9}; for (int c : one.comps[0]) { const P q = at(c % N); lo = {min(lo.x, q.x), min(lo.y, q.y)}; hi = {max(hi.x, q.x), max(hi.y, q.y)}; }
+        vector<int> off; for (int c : one.comps[1]) { const P q = at(c % N); if (far == 0 || q.x < lo.x - far || q.x > hi.x + far || q.y < lo.y - far || q.y > hi.y + far) off.push_back(c); }
+        if (off.empty()) return false;
+        const int had = open; tries++; one.comps[1] = off; join({one}, level); if (open < had) printf("POUR %d %.1f\n", open, far), fflush(stdout);
+        return open < had; };
+    for (double far = 0; open && far <= 10; far += 1.5) for (int k = 0; k < open && el() < t4 && !stop();) if (!reachOut(k, far, false)) k++;
+    for (double last = el(); open && el() < t4 && el() - last < max(2.5, t3 * 0.3) && !stop();) if (reachOut(dice() % open, dice() % 100 * 0.15, true)) last = el();
+    local = 0; if (tries) printf("TRIED %d %.1f\n", tries, el() - t3);
+    if (nets.size() != uncut) { auto old = nets; settle(); if (gaps(pourGaps(nets)) > open) { nets = old; fresh(); for (auto &n : nets) stamp(n, 1); } }
     for (auto &n : nets) if (n.comps.size() && inPour.count(n.id) && !n.toPour) n.missing = 0;
     // Nothing leaves here too close to another net: better a gap in the list than a fault on the board.
-    auto drop = [&](Net &n) { int k = 0; for (size_t j = n.paths.size(); j-- > 0;) if (n.bad[j]) n.paths.erase(n.paths.begin() + j), k++; n.missing += k; n.bad.clear(); return k; };
+    auto drop = [&](Net &n) { if (n.link != -1) { n.paths.clear(); n.bad.clear(); n.missing = 1; return 1; } int k = 0; for (size_t j = n.paths.size(); j-- > 0;) if (n.bad[j]) n.paths.erase(n.paths.begin() + j), k++; n.missing += k; n.bad.clear(); return k; };
     for (auto &n : nets) if (conflicts(n, false, 1)) {
         stamp(n, -1); int k = drop(n); Net less = n;
         route(search[0], n, 0, false, true); stamp(n, 1);           // it may go round
@@ -1159,7 +1571,15 @@ int main(int argc, char **argv) {
     ofstream o(argv[2]); o << fixed << setprecision(6);
     double len = 0; int vias = 0, miss = 0;
     map<int, set<int>> drills; map<int, map<pair<int, int>, double>> lines;      // by net: a poured one comes in several parts
+    map<pair<int, int>, double> coupled;
+    for (auto &n : nets) if (n.link >= 0) { const Link &a = links[n.link]; const Pair &q = pairs[a.pair]; const Shape z(q); if (n.missing || n.paths.empty()) { miss++; o << "MISSING " << q.p << " 1\nMISSING " << q.n << " 1\n"; continue; }
+        const int k0 = z.keep[a.s.g > 3], k1 = z.keep[a.t.g > 3]; Port s = a.s, t = a.t; s.k -= k0 * (DY[s.g] * W + DX[s.g]); t.k += k1 * (DY[t.g] * W + DX[t.g]);
+        auto v = portWay(s, 1, k0 - 1), e = portWay(t, -1, k1 - 1); v.insert(v.end(), n.way.begin(), n.way.end()); v.insert(v.end(), e.begin(), e.end());
+        vector<Trunk> two; coupled[{q.p, q.n}] += split(q, v, two);
+        for (auto &t : two) if (t.layer < 0) o << "PVIA " << t.net << " " << t.a.x << " " << t.a.y << " " << t.w << " " << t.drill << "\n", vias++;
+            else o << "PSEG " << t.net << " " << t.layer << " " << t.a.x << " " << t.a.y << " " << t.b.x << " " << t.b.y << " " << t.w << "\n", len += hypot(t.a.x - t.b.x, t.a.y - t.b.y); }
     for (size_t i = 0; i < nets.size(); i++) {
+        if (nets[i].link != -1) continue;
         const Net &n = nets[i]; auto &drilled = drills[n.id]; auto &drawn = lines[n.id];     // branches can meet at one via on different layers, or share a stretch
         for (auto &p : n.paths) for (size_t i = 0; i + 1 < p.size();) {
             P a = at(p[i] % N); int l = p[i] / N;
@@ -1186,10 +1606,11 @@ int main(int argc, char **argv) {
         if (hypot(d.b.x - d.c.x, d.b.y - d.c.y) > EPS) o << "SEG " << d.net << " " << d.layer << " " << d.b.x << " " << d.b.y << " " << d.c.x << " " << d.c.y << " " << d.hw * 2 << "\n";
         len += hypot(d.a.x - d.b.x, d.a.y - d.b.y) + hypot(d.b.x - d.c.x, d.b.y - d.c.y);
     }
+    for (auto &q : pairs) o << "PAIR " << q.p << " " << q.n << " " << coupled[{q.p, q.n}] << "\n";
     tell(o);
     if (!joinMode) { int lone, bare; auto s = stitch(nets, lone, bare); for (auto &q : s) { P a = at(q.second); const Eff &C = effs[effAt(netCls[q.first], L, q.second)]; o << "STITCH " << q.first << " " << a.x << " " << a.y << " " << C.vr * 2 << " " << C.drill << "\n"; }
         if (lone) o << "LONE " << lone << "\n";
         if (bare) o << "BARE " << bare << "\n"; }
     if (!joinMode && open) o << "CUT " << open << "\n";
-    printf("DONE %d %d %.0f %d %.1f\n", joins - miss, joins, len, vias, el());
+    printf("DONE %d %d %.0f %d %.1f\n", joins - miss - open, joins, len, vias, el());      // cut off pieces of a pour count as well
 }

@@ -76,6 +76,28 @@ def check(seed, nets, ground=0):
     return bad == 0 and open_ == 0
 
 
+def wide(seed, nets):
+    """A pair with tracks wider than its vias, made to change layer among other nets: those keep clear of the ends of its tracks too."""
+    size, w, clear, box = 30, 0.8, 0.3, lambda x, y: f"4 {x - .3:.4f} {y - .3:.4f} {x + .3:.4f} {y - .3:.4f} {x + .3:.4f} {y + .3:.4f} {x - .3:.4f} {y + .3:.4f}"
+    lines, pads = board(seed, nets)
+    pads = [q for q in pads if abs(q[3] - 15) > 3 and not 12 < q[2] < 18]
+    pads = [q for q in pads if sum(o[0] == q[0] for o in pads) == 2]
+    lines = [f"CLASS {WIDTH} {clear} {VIA} {DRILL} -1" if l.startswith("CLASS") else l for l in lines if not l.startswith("PAD ")] + [f"NET {nets + k} 0 0 D{k}" for k in (1, 2)] + [f"KEEP 1 1 1 4 13 0 17 0 17 {size} 13 {size}", f"PAIR {nets + 1} {nets + 2} {w} 0.15"]
+    pads += [(nets + k, 1, x, 14 + k * 0.95 - 0.425) for k in (1, 2) for x in (2, 28)]
+    lines += [f"PAD {net} {m} {clear} {box(x, y)}" for net, m, x, y in pads]
+    with tempfile.TemporaryDirectory() as t:
+        a, b = Path(t) / "in", Path(t) / "out"
+        a.write_text("\n".join(lines) + "\n")
+        subprocess.run([str(exe), str(a), str(b), "20"], check=True, stdout=subprocess.DEVNULL)
+        out = [l.split() for l in b.read_text().splitlines()]
+    copper = [(int(f[1]), 1 << int(f[2]), (float(f[3]), float(f[4])), (float(f[5]), float(f[6])), float(f[7]) / 2) for f in out if f[0] in ("SEG", "PSEG")]
+    copper += [(int(f[1]), 3, (float(f[2]), float(f[3])), (float(f[2]), float(f[3])), float(f[4]) / 2) for f in out if f[0] in ("VIA", "PVIA")]
+    bad = sum(p[0] != q[0] and min(p[0], q[0]) <= nets and p[1] & q[1] and seg_gap(p[2], p[3], q[2], q[3]) - p[4] - q[4] < clear - 1e-3 for i, p in enumerate(copper) for q in copper[:i])
+    laid = sum(f[0] == "PVIA" for f in out)
+    print(f"seed {seed}: a wide pair with {laid} vias among {nets} nets, {bad} too close")
+    return not bad
+
+
 def halfway():
     """Two vias level with the middle of a grid step: far enough from the points of the grid, 0.001 too near to the track between them."""
     posts = [(5 - 0.599, 5.05), (5 + 0.599, 5.05)]
@@ -109,5 +131,6 @@ def dear():
 if __name__ == "__main__":
     ok = [check(s, n) for s, n in ((1, 10), (2, 25), (3, 40), (4, 40), (5, 50), (6, 50))]
     ok += [check(s, 40, 12) for s in range(7, 13)]
+    ok += [wide(s, n) for s, n in ((2, 55), (4, 30), (7, 30), (9, 55), (15, 30), (17, 55))]
     ok += [halfway(), dear()]
     sys.exit(0 if all(ok) else "FAILED")

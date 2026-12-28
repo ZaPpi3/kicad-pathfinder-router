@@ -35,6 +35,9 @@ class Window(wx.Dialog):
         self.clear = wx.CheckBox(self, label="Remove existing tracks and vias first (locked ones stay)")
         self.stitch = wx.CheckBox(self, label="Add ground vias beside signal vias (needs ground poured on two layers)")
         self.stitch.SetValue(True)
+        self.pairs = wx.CheckBox(self, label="Lay differential pairs side by side, where there is room")
+        self.pairs.SetToolTip("Nets named like USB_D+ and USB_D-, or TX_P and TX_N. Width and gap come from the net class. Those that would cost a connection go as single tracks, and the report says which.")
+        self.pairs.SetValue(True)
         self.yield_ = wx.CheckBox(self, label="Let ground stitching vias give way (put back where there is room)")
         self.yield_.SetToolTip("Ground vias with no track on them are taken out first. After routing, each goes back unless a new track is in its place. Locked ones stay.")
         rf = sorted({k for n in board.GetNetInfo().NetsByNetcode().values() for k in (n.GetNetClassSlow() if hasattr(n, "GetNetClassSlow") else n.GetNetClass()).GetName().split(",") if engine.is_rf(k)})
@@ -50,6 +53,9 @@ class Window(wx.Dialog):
         for i, on in enumerate(self.usual()):
             self.layers.Check(i, on)
         self.stage = wx.StaticText(self, label="Track widths, clearances and vias come from the board's net classes and custom rules.\nExisting tracks are kept and routed around.")
+        odd = engine.mismatch(board, board.GetFileName())
+        self.warn = wx.StaticText(self, label=odd + "\nNew tracks follow the settings. If those are wrong (is the project file missing?), put them right in Board Setup, Net Classes, before you route." if odd else "")
+        self.warn.SetForegroundColour(wx.Colour(176, 80, 0)); self.warn.Wrap(430); self.warn.Show(bool(odd))
         self.bar = wx.Gauge(self, range=100)
         self.clock = wx.StaticText(self, label="")
         self.timer = wx.Timer(self)
@@ -66,7 +72,7 @@ class Window(wx.Dialog):
         buttons = wx.BoxSizer(wx.HORIZONTAL)
         buttons.AddStretchSpacer(); buttons.Add(self.go, 0, wx.RIGHT, 8); buttons.Add(self.close)
         s = wx.BoxSizer(wx.VERTICAL)
-        for w in (row, self.only, self.clear, self.yield_, self.stitch, radio, self.thin, wx.StaticText(self, label="Layers to route on"), self.layers, self.stage, self.bar, self.clock, buttons):
+        for w in (row, self.only, self.clear, self.yield_, self.stitch, self.pairs, radio, self.thin, wx.StaticText(self, label="Layers to route on"), self.layers, self.warn, self.stage, self.bar, self.clock, buttons):
             s.Add(w, 1 if w is self.stage else 0, wx.EXPAND | wx.ALL, 8)
         self.SetSizerAndFit(s)
         self.SetSize((460, max(420, self.GetSize().y)))
@@ -110,12 +116,14 @@ class Window(wx.Dialog):
             cmd.append("--strip")
         if not self.stitch.GetValue():
             cmd.append("--no-stitch")
+        if not self.pairs.GetValue():
+            cmd.append("--no-pairs")
         if self.yield_.GetValue():
             cmd.append("--give-way")
         if self.thin.GetValue():
             cmd.append("--rf-50")
         cmd += ["--rf", self.rf.GetValue().strip(), "--ghz", f"{self.ghz.GetValue():.1f}"]
-        for w in (self.go, self.limit, self.only, self.clear, self.yield_, self.stitch, self.rf, self.ghz, self.thin, self.layers):
+        for w in (self.go, self.limit, self.only, self.clear, self.yield_, self.stitch, self.pairs, self.rf, self.ghz, self.thin, self.layers):
             w.Disable()
         self.close.SetLabel("Stop")
         self.began, self.last = time.time(), ""
@@ -200,7 +208,10 @@ def place(board, res, clear):
         board.Add(t)
         group.AddItem(t)
     if board.Zones():
+        had, _ = engine.untie(board)                     # or KiCad would hang here
         pcbnew.ZONE_FILLER(board).Fill(board.Zones())
+        for z, was in had:
+            z.SetAssignedPriority(was)
     pcbnew.Refresh()
 
 
@@ -231,6 +242,10 @@ def report(res):
                 lines.append(f"There are {res['loose']} ground stitching vias on the board, and some may be in the way. Try again with \"Let ground stitching vias give way\" ticked.")
         if res["spare"]:
             lines.append("Layers not routed on: " + ", ".join(res["spare"]) + ". Ticking one or two of them gives more room, at the cost of cutting into any plane there.")
+    if res["missing"] and res.get("finer"):
+        lines.append(res["finer"] + " With the smaller sizes more may fit: see Board Setup, Net Classes.")
+    if res.get("tied"):
+        lines.append("Copper areas side by side with the same priority: " + ", ".join(res["tied"]) + ". KiCad can hang when it fills them. Give them different priorities in their properties before you fill or check this board.")
     if res["adrift"]:
         lines.append(f"Vias from before that touch nothing now, counted by KiCad as not connected: {len(res['adrift'])}, at " + ", ".join(f"{x:g} / {y:g}" for _, x, y in res["adrift"][:6]) + (" and more." if len(res["adrift"]) > 6 else ".") + " Delete them if they are not needed.")
     if res["inner"]:
@@ -258,9 +273,13 @@ def report(res):
         lines.append(f"Ground stitching vias taken out: {res['lifted']}. Put back: {res['lifted'] - len(res['off'])}.")
     if res["narrow"]:
         lines.append("Narrower than their net class in places, to get to tight pins: " + ", ".join(f"{n} ({v:g} mm)" for n, v in sorted(res["narrow"].items(), key=lambda q: -q[1])[:12]) + ".")
-    if res["pairs"]:
-        lines.append("These look like differential pairs. They were routed as single tracks, so check them or route them by hand first: "
-                     + ", ".join(p[0].rstrip("+Pp") or p[0] for p in res["pairs"][:10]) + ".")
+    short = lambda n: n.rstrip("+Pp").rstrip("_") or n
+    if res.get("coupled"):
+        lines.append("Differential pairs laid side by side: " + "; ".join(f"{short(p)} {mm:g} mm, one is {abs(a_ - b_):.1f} mm longer" for p, _, mm, a_, b_ in res["coupled"][:12]) + (" and more" if len(res["coupled"]) > 12 else "")
+                     + ". Lengths are not matched, so check them where that matters.")
+    single = [p[0] for p in res["pairs"] if p[0] not in {c[0] for c in res.get("coupled", ())}]
+    if single:
+        lines.append("These look like differential pairs but went as two single tracks: " + some(list(map(short, single)), 10) + ".")
     return "\n\n".join(lines).replace("{slash}", "/")
 
 

@@ -46,6 +46,15 @@ The report says which of them changed layer or have another net crossing underne
 - Inner layers that are mostly poured are left alone. Where ground fills several of them, one stays whole, and the others are used only for nets that fit nowhere else, and not at all on a board with RF nets. The report says how much. Tick the layers yourself and only those are used.
 - A board with everything connected is left as it is.
 
+## Differential pairs
+
+- Nets named as pairs (`USB_D+` and `USB_D-`, `TX_P` and `TX_N`) run side by side, with the pair width and gap of their net class.
+- They change layer together, their vias next to each other, and turn at 45 degrees only.
+- At each end the two part as close to their pins as there is room for.
+- A connection comes first. A pair that would leave something open goes as two single tracks, and the report says which.
+- Lengths are not matched. The report gives the difference for each pair.
+- Not on boards with custom rules, nor for pairs with copper laid already, supply pairs or poured nets.
+
 ## Crystals
 
 - Short tracks without layer changes.

@@ -10,13 +10,14 @@ No Java, no exporting and importing files.
 
 - **Have the finished board checked by a professional before production.** Mistakes are possible. A clean design rule check means the copper follows the rules you set, not that the circuit will work.
 - **Lay the important tracks by hand first**, as many as you can: power, ground returns, crystals, USB, HDMI and other fast pairs, RF lines and antennas, and anything analogue or sensitive. The router keeps what you have laid and works round it.
-- This is version 0.1.3, a beta. No board routed with it has been manufactured yet, only checked by KiCad.
+- This is version 0.1.4, a beta. No board routed with it has been manufactured yet, only checked by KiCad.
 
 ## What it does
 
 - Takes track widths, clearances and via sizes from the board's net classes, and respects board minimums, rule areas, edge clearance, hole spacing and solder mask openings.
 - Follows custom rules (`.kicad_dru`). The report names any it could not follow.
 - Keeps the tracks you have already laid. It does the rest, or only the parts you select.
+- Lays differential pairs side by side, at the width and gap of their net class.
 - Knows about zones. Pads get a via into a ground pour, and where tracks cut a pour into pieces it joins them up again.
 - Can make room among ground stitching vias. They often wall in the pins around them, so with that box ticked they are taken out first, and each goes back afterwards unless a new track is in its place.
 - Works on boards with any number of copper layers. Inner layers that are mostly plane are left alone unless you tick them.
@@ -26,7 +27,7 @@ No Java, no exporting and importing files.
 
 ## What it does not do
 
-- **Differential pairs and length matching.** Pairs are routed as single tracks. The report lists nets that look like pairs. Route those by hand first.
+- **Length matching.** Differential pairs are laid side by side where there is room, but their lengths are not evened out. The report gives the difference. Lay the fastest ones by hand first.
 - **Placement.** It routes what you placed. A poor placement gives a poor route.
 - **Every kind of custom rule.** Some are not looked at while routing, see [the rules](docs/rules.md#from-your-board).
 - Zones around through-hole pads can end up with fewer thermal spokes than the zone asks for. KiCad reports these as "starved thermal".
@@ -49,6 +50,7 @@ Needs KiCad 10. The Windows and Linux (x64) router programs are in the zip. On o
    - **Remove existing tracks and vias first** starts from bare. Leave it unticked to keep the tracks you have laid. Locked ones always stay.
    - **Let ground stitching vias give way** if the board already has them. Only ground vias with no track on them are touched, and locked ones stay.
    - **Add ground vias beside signal vias** needs ground poured on two layers.
+   - **Lay differential pairs side by side** goes by the names of the nets, see [the rules](docs/rules.md#differential-pairs).
    - **RF nets or classes** are laid first, see [the rules](docs/rules.md#rf-nets). **Up to GHz** is the highest frequency on them and sets how close together their ground vias go. **RF tracks no wider than 50 ohm needs** works that width out from the layers in your board file, for the top layer over the nearest ground plane. It never goes narrower than your rules allow.
    - **Layers to route on** starts with the outer layers, and inner ones that are not mostly plane.
 5. Press **Route**. The open board is not touched until the end. **Stop** ends it early and keeps what is done so far.
@@ -58,15 +60,15 @@ Needs KiCad 10. The Windows and Linux (x64) router programs are in the zip. On o
 
 | KiCad demo board | To join | Freerouting: time | not joined | new errors | Pathfinder: time | not joined | new errors |
 |---|---|---|---|---|---|---|---|
-| sonde xilinx | 48 | 2.6 s | 1 | 2 | 6.3 s | 0 | 0 |
-| complex_hierarchy | 84 | 61.8 s | 14 | 2 | 7.4 s | 0 | 0 |
-| pic_programmer | 86 | 18.2 s | 1 | 27 | 8.5 s | 0 | 0 |
-| StickHub | 128 | 62.0 s | 7 | 33 | 12.2 s | 0 | 0 |
-| multichannel_mixer | 173 | 33.3 s | 0 | 5 | 9.9 s | 0 | 0 |
-| One-Air-Max | 316 | 63.3 s | 63 | 17 | 22.1 s | 0 | 0 |
-| coldfire kit | 478 | 63.1 s | 125 | 10 | 32.2 s | 0 | 0 |
+| sonde xilinx | 48 | 2.6 s | 1 | 2 | 5.8 s | 0 | 0 |
+| complex_hierarchy | 84 | 61.8 s | 14 | 2 | 7.1 s | 0 | 0 |
+| pic_programmer | 86 | 18.2 s | 1 | 27 | 7.9 s | 0 | 0 |
+| StickHub | 128 | 62.0 s | 7 | 33 | 48.8 s | 0 | 0 |
+| multichannel_mixer | 173 | 33.3 s | 0 | 5 | 9.5 s | 0 | 0 |
+| One-Air-Max | 316 | 63.3 s | 63 | 17 | 24.1 s | 0 | 0 |
+| coldfire kit | 478 | 63.1 s | 125 | 10 | 31.3 s | 0 | 0 |
 
-Same bare boards, same rules, 4 threads and a limit of 60 seconds each, on a six-core i5-10400F, against Freerouting 2.6.0. KiCad's own design rule check is the judge. Our times include that check, Freerouting's do not.
+Same bare boards, same rules, 4 threads and a limit of 60 seconds each, on a six-core i5-10400F, against Freerouting 2.6.0. KiCad's own design rule check is the judge. Our times include that check, Freerouting's do not. StickHub takes that long because it has nine differential pairs in very little room.
 
 Freerouting is quicker on the smallest board. It also gets further when given more time: in 5 minutes it joined everything on StickHub, with 22 new errors, and left 38 open on One-Air-Max.
 
@@ -98,6 +100,8 @@ With KiCad's Python:
     python tests/reach.py OUT             # through KiCad: wide tracks into small pads, RF pins in a tight row
     python tests/holes.py OUT             # through KiCad: bare rings round holes, stitching vias that give way
     python tests/uses.py DEMOS OUT        # through KiCad, with KiCad's Python and its demo boards
+    python tests/pairs.py OUT             # through KiCad: pairs at the right gap, never at the cost of a connection
+    python tests/ties.py OUT              # through KiCad: copper areas that KiCad itself hangs on
     python tests/again.py BOARD OUT       # through KiCad: removing old tracks and routing again
     python tests/habits.py BOARD...       # counts layout habits that a design rule check does not look at
     python tools/package.py       # the zip for KiCad

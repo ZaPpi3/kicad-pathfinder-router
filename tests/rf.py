@@ -97,8 +97,10 @@ def look(dst, spacing):
     under = {o.GetNetname() for o in b.GetTracks() if o.GetNetname().startswith("S") and o.Type() != pcbnew.PCB_VIA_T for t in line if o.GetLayer() != t.GetLayer() and t.GetEffectiveShape(t.GetLayer()).Collide(o.GetEffectiveShape(o.GetLayer()), 0)}
     posts = [t.GetPosition() for t in b.GetTracks() if t.Type() == pcbnew.PCB_VIA_T and t.GetNetname() == "GND"]
     along = [(t.GetStart().x + (t.GetEnd().x - t.GetStart().x) * k / 20, t.GetStart().y + (t.GetEnd().y - t.GetStart().y) * k / 20) for t in line for k in range(21)]
-    away = lambda q: MM(min((math.hypot(v.x - q[0], v.y - q[1]) for v in posts), default=FM(99)))
-    close, gap = min(map(away, along), default=0) - WIDE / 2 - 0.3, max(map(away, along), default=99)
+    own = [p.GetPosition() for p in b.GetPads() if p.GetNetname() == "GND"]
+    added = [v for v in posts if all(math.hypot(v.x - o.x, v.y - o.y) > FM(1.4) for o in own)]      # not a pad's own way down
+    away = lambda q, to=posts: MM(min((math.hypot(v.x - q[0], v.y - q[1]) for v in to), default=FM(99)))
+    close, gap = min((away(q, added) for q in along), default=0) - WIDE / 2 - 0.3, max(map(away, along), default=99)
     return len(vias), round(thin, 2), sum(n != 2 for n in ends.values()), sorted(under), round(gap, 1), round(close, 2)
 
 
